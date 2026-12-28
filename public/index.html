@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" id="meta-color-scheme" content="light dark">
+  <meta name="theme-color" id="meta-theme-color" content="#f3f4f8">
+  <meta name="description" content="Заметки и списки ToDo">
+  <title>Заметки и ToDo</title>
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./styles.css?v=16">
+  <script src="./js/theme.js?v=16"></script>
+  <script type="module" src="./js/app.js?v=16"></script>
+</head>
+<body>
+  <!-- Boot / session check -->
+  <div id="boot" class="boot" role="status" aria-live="polite">
+    <div class="boot-card">
+      <img src="./icon.svg" alt="" class="boot-logo" width="56" height="56">
+      <div class="spinner" aria-hidden="true"></div>
+      <p id="boot-message">Загрузка…</p>
+      <button type="button" id="boot-retry" class="btn primary" hidden>Повторить</button>
+    </div>
+  </div>
+
+  <!-- Login (accounts are provisioned by the server administrator via notes-admin) -->
+  <main id="auth" class="auth" hidden>
+    <section class="auth-card" aria-labelledby="auth-title">
+      <div class="brand brand-lg">
+        <img src="./icon.svg" alt="" width="40" height="40">
+        <div>
+          <h1 id="auth-title">Вход в Заметки</h1>
+          <p class="muted">Заметки и списки дел (ToDo) всегда под рукой</p>
+        </div>
+      </div>
+
+      <div id="auth-notice" class="alert info" role="status" hidden></div>
+
+      <form id="auth-form" class="auth-form" novalidate>
+        <div class="field">
+          <label for="auth-username">Логин</label>
+          <input id="auth-username" name="username" class="input" type="text" autocomplete="username"
+                 autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="32" required
+                 aria-describedby="auth-username-hint">
+          <small id="auth-username-hint" class="hint">Логин 3–32 символа: начинается с латинской буквы или цифры, далее _ . -</small>
+        </div>
+        <div class="field">
+          <label for="auth-password">Пароль</label>
+          <div class="password-wrap">
+            <input id="auth-password" name="password" class="input" type="password" autocomplete="current-password"
+                   maxlength="128" required aria-describedby="auth-password-hint">
+            <button type="button" class="pass-toggle" data-toggle-for="auth-password" aria-label="Показать пароль" aria-pressed="false">👁</button>
+          </div>
+          <small id="auth-password-hint" class="hint">Пароль от 8 символов</small>
+        </div>
+        <div id="auth-error" class="alert error" role="alert" hidden></div>
+        <button type="submit" id="auth-submit" class="btn primary block lg">Войти</button>
+      </form>
+      <p class="auth-caption">Учётные записи создаются администратором сервера</p>
+      <div class="auth-theme-row">
+        <button type="button" id="auth-theme-toggle" class="btn ghost sm" data-theme-toggle="full" title="Сменить тему"></button>
+      </div>
+    </section>
+  </main>
+
+  <!-- Mandatory first-login password change -->
+  <main id="pwchange" class="auth" hidden>
+    <section class="auth-card" aria-labelledby="pwchange-title">
+      <div class="brand brand-lg">
+        <img src="./icon.svg" alt="" width="40" height="40">
+        <div>
+          <h1 id="pwchange-title">Смена временного пароля</h1>
+          <p class="muted">Перед началом работы задайте собственный пароль</p>
+        </div>
+      </div>
+      <p class="pw-user">Пользователь: <strong id="pwchange-user"></strong></p>
+
+      <form id="pwchange-form" class="auth-form" novalidate>
+        <input type="text" name="username" autocomplete="username" class="visually-hidden" tabindex="-1" aria-hidden="true" readonly>
+        <div class="field">
+          <label for="pwc-current">Текущий (временный) пароль</label>
+          <div class="password-wrap">
+            <input id="pwc-current" name="currentPassword" class="input" type="password" autocomplete="current-password" maxlength="128" required>
+            <button type="button" class="pass-toggle" data-toggle-for="pwc-current" aria-label="Показать пароль" aria-pressed="false">👁</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="pwc-new">Новый пароль</label>
+          <div class="password-wrap">
+            <input id="pwc-new" name="newPassword" class="input" type="password" autocomplete="new-password" maxlength="128" required aria-describedby="pwc-new-hint">
+            <button type="button" class="pass-toggle" data-toggle-for="pwc-new" aria-label="Показать пароль" aria-pressed="false">👁</button>
+          </div>
+          <small id="pwc-new-hint" class="hint">8–128 символов, не совпадает с текущим паролем и логином</small>
+        </div>
+        <div class="field">
+          <label for="pwc-repeat">Повторите новый пароль</label>
+          <input id="pwc-repeat" name="repeatPassword" class="input" type="password" autocomplete="new-password" maxlength="128" required>
+        </div>
+        <div class="alert error" data-role="error" role="alert" hidden></div>
+        <button type="submit" class="btn primary block lg">Сменить пароль и продолжить</button>
+      </form>
+      <button type="button" id="pwchange-logout" class="btn ghost block">Выйти</button>
+    </section>
+  </main>
+
+  <!-- Workspace -->
+  <div id="app" class="app" hidden>
+    <aside class="sidebar" aria-label="Заметки">
+      <header class="sidebar-head">
+        <div class="head-row">
+          <img src="./icon.svg" alt="Заметки" class="head-logo" width="28" height="28">
+          <span class="user-badge" title="Вы вошли как">
+            <span id="user-avatar" class="avatar" aria-hidden="true"></span>
+            <span id="user-name" class="user-name"></span>
+          </span>
+          <button type="button" id="logout-btn" class="btn ghost sm">Выйти</button>
+        </div>
+        <div class="head-row head-tools">
+          <button type="button" id="theme-toggle" class="btn ghost sm" data-theme-toggle="full" title="Сменить тему"></button>
+          <button type="button" id="change-pw-btn" class="btn ghost sm">🔑 Сменить пароль</button>
+        </div>
+      </header>
+
+      <div class="create-row">
+        <button type="button" id="new-text" class="btn primary">+ Заметка</button>
+        <button type="button" id="new-shopping" class="btn accent">+ ToDo</button>
+      </div>
+
+      <div class="search-wrap">
+        <span class="search-icon" aria-hidden="true">🔍</span>
+        <input type="search" id="search" class="input search" placeholder="Поиск по заметкам и ToDo…"
+               aria-label="Поиск по заметкам и ToDo" maxlength="200" autocomplete="off">
+      </div>
+
+      <div class="scopes" role="group" aria-label="Чьи заметки">
+        <button type="button" class="scope" data-scope="all" aria-pressed="true">Все</button>
+        <button type="button" class="scope" data-scope="mine" aria-pressed="false">Мои</button>
+        <button type="button" class="scope" data-scope="shared" aria-pressed="false">Доступные мне</button>
+      </div>
+      <div class="filters" role="group" aria-label="Фильтр по типу">
+        <button type="button" class="pill" data-filter="all" aria-pressed="true">Все</button>
+        <button type="button" class="pill" data-filter="text" aria-pressed="false">📝 Заметки</button>
+        <button type="button" class="pill" data-filter="todo" aria-pressed="false">✅ ToDo</button>
+      </div>
+
+      <div id="list-status" class="list-status" role="status" aria-live="polite"></div>
+      <ul id="note-list" class="note-list" aria-label="Список заметок"></ul>
+      <button type="button" id="load-more" class="btn ghost sm block load-more" hidden>Показать ещё</button>
+    </aside>
+
+    <main id="editor-pane" class="editor-pane">
+      <div id="empty-state" class="empty-state">
+        <div class="empty-illustration" aria-hidden="true">🗒️</div>
+        <h2>Выберите заметку</h2>
+        <p class="muted">или создайте новую заметку или список ToDo</p>
+        <div class="empty-actions">
+          <button type="button" id="empty-new-text" class="btn primary">+ Заметка</button>
+          <button type="button" id="empty-new-shopping" class="btn accent">+ ToDo</button>
+        </div>
+      </div>
+
+      <div id="editor-loading" class="editor-loading" role="status" hidden>
+        <div class="spinner" aria-hidden="true"></div>
+        <span>Открываем заметку…</span>
+      </div>
+
+      <section id="editor" class="editor" hidden aria-label="Редактор заметки">
+        <header class="editor-head">
+          <div class="editor-toolbar">
+            <button type="button" id="back-btn" class="btn ghost sm back-btn">← Все заметки</button>
+            <span id="editor-type" class="type-chip"></span>
+            <span id="owner-pill" class="owner-pill" hidden></span>
+            <span class="save-wrap">
+              <span id="save-status" class="save-status" role="status" aria-live="polite"></span>
+              <button type="button" id="save-retry" class="link-btn" hidden>Повторить</button>
+            </span>
+            <button type="button" id="editor-theme-toggle" class="icon-btn editor-theme-btn" data-theme-toggle="icon" title="Сменить тему" aria-label="Сменить тему"></button>
+            <div class="editor-actions">
+              <div id="palette" class="palette" role="radiogroup" aria-label="Цвет заметки"></div>
+              <button type="button" id="share-btn" class="btn ghost sm share-btn" hidden>👥 Поделиться</button>
+              <button type="button" id="pin-btn" class="icon-btn" aria-pressed="false" title="Закрепить">📌</button>
+              <button type="button" id="delete-btn" class="icon-btn danger" title="Удалить заметку" aria-label="Удалить заметку">🗑</button>
+            </div>
+          </div>
+          <input id="title-input" class="title-input" type="text" maxlength="200" autocomplete="off"
+                 aria-label="Название заметки" placeholder="Название заметки…">
+          <div id="editor-meta" class="editor-meta"></div>
+          <div id="conflict-banner" class="conflict-banner" role="alert" hidden>
+            <span id="conflict-text" class="conflict-text">Заметка изменена на другом устройстве. Выберите действие:</span>
+            <div class="conflict-actions">
+              <button type="button" id="conflict-keep" class="btn primary sm">Сохранить мои изменения</button>
+              <button type="button" id="conflict-load" class="btn ghost sm">Загрузить с сервера</button>
+            </div>
+          </div>
+        </header>
+
+        <div id="text-view" class="text-view" hidden>
+          <textarea id="content-input" class="content-input" maxlength="100000" placeholder="Начните писать заметку…"
+                    aria-label="Текст заметки"></textarea>
+          <footer class="text-footer">
+            <span id="counter"></span>
+          </footer>
+        </div>
+
+        <div id="shopping-view" class="shopping-view" hidden>
+          <div id="group-filter-bar" class="grp-filter-bar" role="toolbar" aria-label="Фильтр по группам">
+            <button type="button" id="filter-all-btn" class="grp-filter-btn grp-filter-all" aria-pressed="true">Все</button>
+            <div id="filter-recent-groups" class="grp-filter-recent" role="group" aria-label="Последние 5 групп"></div>
+            <button type="button" id="filter-more-btn" class="grp-filter-btn grp-filter-more" aria-haspopup="dialog" aria-expanded="false">Ещё ▾</button>
+          </div>
+          <div class="columns">
+            <section class="col col-tobuy" aria-labelledby="h-tobuy">
+              <header class="col-head">
+                <h2 id="h-tobuy">Сделать <span id="count-tobuy" class="count">0</span></h2>
+                <button type="button" id="all-bought" class="btn ghost sm" hidden>Всё готово →</button>
+              </header>
+              <form id="add-form" class="add-form" novalidate>
+                <input id="add-text" class="input" type="text" placeholder="Добавить пункт…" maxlength="300"
+                       aria-label="Название пункта" autocomplete="off" enterkeyhint="done">
+                <input id="add-qty" class="input qty-input" type="text" placeholder="Кол-во" maxlength="64"
+                       aria-label="Количество (необязательно)" autocomplete="off" enterkeyhint="done">
+                <button type="submit" class="btn primary">Добавить</button>
+                <div class="add-group-row">
+                  <button type="button" id="add-group-btn" class="grp-select-btn" aria-haspopup="dialog" aria-expanded="false" aria-label="Выбрать группу"></button>
+                  <div id="add-recent-groups" class="grp-recent-strip" role="group" aria-label="Последние 5 групп"></div>
+                </div>
+              </form>
+              <div id="add-error" class="field-error" role="alert" hidden></div>
+              <ul id="list-tobuy" class="items" aria-label="Сделать"></ul>
+              <p id="empty-tobuy" class="col-empty">Список пуст — добавьте первый пункт</p>
+            </section>
+
+            <section class="col col-bought" aria-labelledby="h-bought">
+              <header class="col-head">
+                <h2 id="h-bought">Готово <span id="count-bought" class="count">0</span></h2>
+              </header>
+              <ul id="list-bought" class="items" aria-label="Готово"></ul>
+              <p id="empty-bought" class="col-empty">Здесь появятся выполненные пункты. Нажмите →, чтобы перенести пункт.</p>
+              <footer id="bought-actions" class="col-foot" hidden>
+                <button type="button" id="restore-all" class="btn ghost sm">← Вернуть всё</button>
+                <button type="button" id="clear-bought" class="btn ghost sm danger-text">Очистить готовое</button>
+              </footer>
+            </section>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Generic confirm -->
+  <dialog id="confirm-dialog" class="dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-message"></p>
+    <div class="dialog-actions">
+      <button type="button" id="confirm-cancel" class="btn ghost">Отмена</button>
+      <button type="button" id="confirm-ok" class="btn danger">Удалить</button>
+    </div>
+  </dialog>
+
+  <!-- Change password (any time) -->
+  <dialog id="pw-dialog" class="dialog" aria-labelledby="pw-dialog-title">
+    <form id="pw-dialog-form" class="auth-form" novalidate>
+      <h2 id="pw-dialog-title">Смена пароля</h2>
+      <input type="text" name="username" autocomplete="username" class="visually-hidden" tabindex="-1" aria-hidden="true" readonly>
+      <div class="field">
+        <label for="pwd-current">Текущий пароль</label>
+        <input id="pwd-current" name="currentPassword" class="input" type="password" autocomplete="current-password" maxlength="128" required>
+      </div>
+      <div class="field">
+        <label for="pwd-new">Новый пароль</label>
+        <input id="pwd-new" name="newPassword" class="input" type="password" autocomplete="new-password" maxlength="128" required aria-describedby="pwd-new-hint">
+        <small id="pwd-new-hint" class="hint">8–128 символов, не совпадает с текущим паролем и логином</small>
+      </div>
+      <div class="field">
+        <label for="pwd-repeat">Повторите новый пароль</label>
+        <input id="pwd-repeat" name="repeatPassword" class="input" type="password" autocomplete="new-password" maxlength="128" required>
+      </div>
+      <div class="alert error" data-role="error" role="alert" hidden></div>
+      <div class="dialog-actions">
+        <button type="button" id="pw-dialog-cancel" class="btn ghost">Отмена</button>
+        <button type="submit" class="btn primary">Сохранить пароль</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Sharing -->
+  <dialog id="share-dialog" class="dialog dialog-wide" aria-labelledby="share-title">
+    <div class="dialog-head">
+      <div>
+        <h2 id="share-title">Доступ к заметке</h2>
+        <p id="share-note-title" class="muted share-note-title"></p>
+      </div>
+      <button type="button" id="share-x" class="icon-btn" aria-label="Закрыть">✕</button>
+    </div>
+
+    <div id="share-error" class="alert error" role="alert" hidden></div>
+
+    <section class="share-section" aria-labelledby="share-h1">
+      <h3 id="share-h1">Выдать доступ</h3>
+      <form id="share-form" class="share-form" novalidate>
+        <select id="share-user" class="input" aria-label="Пользователь из вашего списка"></select>
+        <select id="share-perm" class="input" aria-label="Права доступа">
+          <option value="read">Только чтение</option>
+          <option value="write">Чтение и изменение</option>
+        </select>
+        <button type="submit" id="share-submit" class="btn primary">Поделиться</button>
+      </form>
+      <p id="share-user-hint" class="hint"></p>
+    </section>
+
+    <section class="share-section" aria-labelledby="share-h2">
+      <h3 id="share-h2">Пополнить свой список пользователей (вручную)</h3>
+      <form id="contact-form" class="contact-form" novalidate>
+        <input id="contact-input" class="input" type="text" placeholder="Имя пользователя (логин)…" maxlength="32"
+               autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="contact-hint">
+        <button type="submit" id="contact-submit" class="btn ghost">+ В список</button>
+      </form>
+      <small id="contact-hint" class="hint">3–32 символа: начинается с латинской буквы или цифры, далее _ . -</small>
+      <ul id="contact-chips" class="chips" aria-label="Ваш список пользователей"></ul>
+    </section>
+
+    <section class="share-section" aria-labelledby="share-h3">
+      <h3 id="share-h3">Кому открыт доступ к этой заметке</h3>
+      <ul id="share-list" class="share-list"></ul>
+      <p id="share-none" class="muted share-none">Пока доступ никому не открыт.</p>
+      <p class="hint">Если указанный пользователь существует, заметка появится у него в списке с выбранными правами.</p>
+    </section>
+
+    <div class="dialog-actions">
+      <button type="button" id="share-close" class="btn primary">Готово</button>
+    </div>
+  </dialog>
+
+  <!-- Transfer quantity prompt (Сделать -> Готово when item has a quantity) -->
+  <dialog id="transfer-qty-dialog" class="dialog" aria-labelledby="tqty-title">
+    <form id="tqty-form" class="tqty-form" novalidate>
+      <h2 id="tqty-title">Перенести в «Готово»</h2>
+      <p id="tqty-item" class="tqty-item"></p>
+      <p id="tqty-orig" class="muted tqty-orig"></p>
+      <div class="tqty-stepper">
+        <button type="button" id="tqty-dec" class="btn ghost stepper-btn" aria-label="Уменьшить количество">−</button>
+        <input id="tqty-input" class="input tqty-input" type="text" maxlength="64" autocomplete="off"
+               aria-label="Количество для переноса">
+        <button type="button" id="tqty-inc" class="btn ghost stepper-btn" aria-label="Увеличить количество">+</button>
+      </div>
+      <p id="tqty-hint" class="tqty-hint" role="status" aria-live="polite"></p>
+      <div id="tqty-error" class="alert error" role="alert" hidden></div>
+      <div class="dialog-actions">
+        <button type="button" id="tqty-cancel" class="btn ghost">Отмена</button>
+        <button type="submit" id="tqty-ok" class="btn primary" autofocus>OK</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Group selector popover (for Add-Item and Inline-Edit) -->
+  <div id="add-group-menu" class="grp-menu" role="dialog" aria-label="Выбор группы" hidden>
+    <ul id="add-group-list" class="grp-menu-list"></ul>
+    <div id="new-group-area" class="grp-menu-foot">
+      <button type="button" id="new-group-toggle" class="btn ghost sm block">+ Новая группа…</button>
+      <form id="new-group-form" class="new-group-form" novalidate hidden>
+        <input id="new-group-name" class="input sm" type="text" maxlength="48" placeholder="Название новой группы…"
+               aria-label="Название новой группы" autocomplete="off">
+        <button type="submit" id="new-group-submit" class="btn primary sm">Создать</button>
+      </form>
+      <div id="new-group-error" class="field-error compact" role="alert" hidden></div>
+    </div>
+  </div>
+
+  <!-- Remaining groups filter popover -->
+  <div id="filter-more-menu" class="grp-menu" role="dialog" aria-label="Остальные группы" hidden>
+    <ul id="filter-more-list" class="grp-menu-list"></ul>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

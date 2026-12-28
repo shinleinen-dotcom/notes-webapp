@@ -1,0 +1,314 @@
+Notes & ToDo (Standalone) — v1.0.0
+==================================
+
+Автономный дистрибутив веб-приложения для текстовых заметок и двухколоночных списков ToDo
+(«Сделать» ⇄ «Готово») с группами пунктов, общим доступом, личным справочником контактов и
+светлой/тёмной темой.
+
+Репозиторий: https://github.com/shinleinen-dotcom/notes-webapp (лицензия MIT, см. LICENSE).
+Документация в комплекте доступна в трёх форматах: README.md, README.txt и README.html.
+
+- Бэкенд: Python 3 + Flask + Gunicorn + SQLite (WAL с автоматическими миграциями).
+- Фронтенд: чистое SPA (public/) на ES-модулях без этапа сборки.
+- Поддерживаемые системы (install.sh): Ubuntu 24.04+ и Debian 13+ (systemd, python3 должен
+  быть установлен до запуска). Используются только системные apt-пакеты python3-flask (с
+  python3-werkzeug >= 2.3 для scrypt) и gunicorn (опционально caddy и fail2ban). Debian 12
+  со штатным apt не поддерживается (Werkzeug 2.2.2 без scrypt) и явно отклоняется до
+  внесения изменений.
+- Управление пользователями: только администратором сервера через CLI sudo notes-admin.
+  Самостоятельной регистрации нет; при первом входе требуется сменить временный пароль.
+
+Возможности
+-----------
+
+- Текстовые заметки и списки ToDo с двумя колонками («Сделать» и «Готово»), переносом
+  стрелками и переупорядочиванием пунктов внутри колонки.
+- 16 встроенных групп пунктов ToDo с 3D-иконками (включая «Гастрономия» и «Прочее»),
+  пользовательские группы с автоматическим подбором уникальных цветов, фильтрация по группе
+  и список 5 последних использованных групп.
+- Опциональные количества в пунктах ToDo: диалог переноса с кнопками −/+, автоматический
+  пересчёт остатка, возврат пункта при обнулении, суммирование дубликатов при добавлении и
+  при массовых операциях.
+- Закрепление заметок (личное для получателей), цветовые метки, поиск без учёта регистра
+  (включая кириллицу) по заголовку, тексту, пунктам, названиям групп и владельцу.
+- Личный справочник контактов и совместный доступ к заметкам с правами read (только чтение)
+  и write (чтение и изменение).
+- Светлая и тёмная тема с защитой от принудительной инверсии цветов (Auto-Dark) в мобильных
+  браузерах.
+
+Проверка архива и быстрая установка (Ubuntu 24.04+ / Debian 13+, systemd)
+-------------------------------------------------------------------------
+
+Установка из GitHub-репозитория:
+
+    git clone https://github.com/shinleinen-dotcom/notes-webapp.git
+    cd notes-webapp
+
+    # Вариант А: с доменом (авто-HTTPS Let's Encrypt, порт и ufw настроятся сами, создастся admin)
+    sudo bash install.sh -y --domain notes.example.com
+
+    # Вариант Б: вообще без параметров (сам определит IP или существующий Nginx/Caddy, создаст admin)
+    sudo bash install.sh -y
+
+Или установка из релизного архива (с проверкой контрольной суммы):
+
+    sha256sum -c notes-webapp-standalone-1.0.0.tar.gz.sha256
+    tar -xzf notes-webapp-standalone-1.0.0.tar.gz
+    cd notes-webapp-standalone-1.0.0
+    sudo bash install.sh -y --domain notes.example.com
+
+Или запустите интерактивно (sudo bash install.sh) — достаточно 3 раза нажать Enter (режим,
+домен/IP, логин первого пользователя) либо ввести свои значения. Внутренний порт (8081 или
+первый свободный), фаервол ufw (если включён) и временный пароль настраиваются
+автоматически.
+
+Поддерживаются 3 режима работы:
+
+1. Автоматический HTTPS через Caddy (--mode caddy, включается автоматически при --domain /
+   --ip)
+   - Для домена (--domain notes.example.com): Caddy запускает выпуск и автопродление
+     сертификата Let's Encrypt асинхронно после старта (проверить статус: journalctl -u
+     caddy -n 50 --no-pager). По умолчанию используются TCP-порты 443 и 80 (HTTP-01 и
+     редирект http:// → https://); с флагом --no-http отключаются и порт 80, и HTTP-01
+     (остаётся только TCP 443 и TLS-ALPN-01).
+   - Для IP-адреса (--ip 203.0.113.10): Caddy выпускает самоподписанный сертификат (tls
+     internal) и слушает только TCP-порт 443 (порт 80 не открывается). Браузеры покажут
+     предупреждение, пока сертификат не будет принят вручную или на устройства не будет
+     установлен локальный корневой CA Caddy
+     (/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt). Для доверенного
+     HTTPS без настройки клиентов используйте домен.
+   - Управляемый Caddy работает с admin off (локальный порт 2019 закрыт от приложений) и
+     TCP-протоколами h1/h2 (без UDP/QUIC).
+   - Фаервол ufw: если ufw уже включён (Status: active), установщик автоматически откроет
+     только нужные порты (443/tcp, а для домена без --no-http ещё 80/tcp). Отключить это
+     можно флагом --no-firewall. Неактивный ufw установщик никогда не включает.
+   - Установщик не перезапишет чужой /etc/caddy/Caddyfile — при наличии своего Nginx/Caddy
+     или занятого порта 443 в режиме -y автоматически выбирается proxy. Если на сервере за
+     NAT нет публичного IP, -y без --domain/--ip безопасно выберет local.
+2. За существующим прокси (--mode proxy)
+   - Приложение слушает только 127.0.0.1:<PORT> с TRUST_PROXY=1 и COOKIE_SECURE=1 (для
+     HTTPS-прокси; для HTTP укажите --cookie-secure 0).
+   - Порты 80 и 443 не затрагиваются.
+   - Готовые конфиги с подставленным портом и подпутём создаются в
+     /etc/notes-webapp/examples/ (caddy-domain.caddy, caddy-subpath.caddy,
+     nginx-domain.conf, nginx-subpath.conf).
+3. Только локальный HTTP (--mode local)
+   - Приложение слушает только 127.0.0.1:<PORT> (COOKIE_SECURE=0, TRUST_PROXY=0).
+   - Удобно для локального Linux или доступа с другого компьютера через SSH-туннель:
+       ssh -L 8081:127.0.0.1:8081 user@server
+     После этого откройте http://127.0.0.1:8081/ в браузере.
+
+[Примеры неинтерактивной установки]
+
+    # Авто-HTTPS по домену (всё автоматом, первый пользователь — admin)
+    sudo bash install.sh -y --domain notes.example.com
+
+    # Авто-HTTPS по домену только на порту 443 (без порта 80) с именем alice
+    sudo bash install.sh -y --domain notes.example.com --no-http --admin-user alice
+
+    # Авто-HTTPS по IP (только порт 443, self-signed tls internal) + fail2ban
+    sudo bash install.sh -y --ip 203.0.113.10 --with-fail2ban --admin-user alice
+
+    # За существующим Nginx/Caddy на подпути /notes/
+    sudo bash install.sh -y --mode proxy --subpath /notes --admin-user alice
+
+    # Локальный HTTP на порту 8090
+    sudo bash install.sh -y --mode local --port 8090 --admin-user alice
+
+[Основные флаги install.sh]
+
+  Флаг                      Назначение
+  ------------------------  ------------------------
+  -y, --yes                 быстрая установка/обновление без единого вопроса (автовыбор
+                            режима, IP, свободного порта, ufw и пользователя admin)
+  --mode caddy|proxy|local  явно задать режим веб-сервера / HTTPS
+  --upgrade                 обновить установленную версию с сохранением настроек и БД
+  --domain DOMAIN           домен для Caddy auto-HTTPS (автоматически включает --mode caddy)
+  --ip IP                   IPv4/IPv6 для Caddy HTTPS на порту 443 (автоматически включает
+                            --mode caddy)
+  --email EMAIL             опциональный контактный email учётной записи ACME (требует
+                            --domain)
+  --no-http                 отключить порт 80 и ACME HTTP-01 в Caddy (только HTTPS на 443 /
+                            TLS-ALPN-01; для --ip включается автоматически)
+  --open-firewall           открыть нужные порты Caddy в активном ufw (включено по умолчанию
+                            в режиме caddy)
+  --no-firewall             не изменять правила ufw (при необходимости вывести команды
+                            вручную)
+  --subpath /PATH           публикация по подпути (например /notes; / или пусто — корень
+                            сайта)
+  --port PORT               порт Gunicorn на 127.0.0.1 (1024–65535; по умолчанию автовыбор с
+                            8081)
+  --cookie-secure 0|1       переопределить COOKIE_SECURE (по умолчанию 1 для caddy/proxy, 0
+                            для local)
+  --with-fail2ban           установить и настроить fail2ban (игнорируется в режиме local;
+                            эффективно при прокси на том же узле)
+  --admin-user USERNAME     логин первого пользователя при пустой БД (в режиме -y по
+                            умолчанию admin)
+  --admin-password-stdin    прочитать пароль первого пользователя из stdin (требует
+                            --admin-user)
+  --skip-user               не создавать первого пользователя при установке
+  --non-interactive         не задавать интерактивные вопросы (вернуть ошибку при нехватке
+                            флагов; без -y и --admin-user первый пользователь не создаётся)
+
+Полная справка: bash install.sh --help.
+
+Управление пользователями (notes-admin)
+---------------------------------------
+
+    sudo notes-admin list
+    sudo notes-admin create-user alice --gen-password      # сгенерирует временный пароль
+    sudo notes-admin create-user bob                       # спросит пароль скрыто (getpass)
+    sudo notes-admin reset-password alice --gen-password   # сбросит пароль и отзовёт все сессии
+    sudo notes-admin delete-user bob                       # удалит пользователя и все его заметки
+
+Также поддерживаются флаги --password-stdin (для create-user / reset-password) и --yes (для
+delete-user).
+
+  [!] При первом входе по временному паролю все операции с заметками и контактами
+      заблокированы до смены пароля.
+
+Обновление без потери данных
+----------------------------
+
+Распакуйте новую версию архива и выполните:
+
+    sudo bash install.sh --upgrade
+
+(Или просто sudo bash install.sh — существующая установка определяется автоматически.)
+
+Перед обновлением автоматически:
+
+- проверяется совместимость зависимостей и валидность подготовленного Caddyfile до изменения
+  рабочих файлов;
+- сервис кратковременно останавливается и создаётся консистентная резервная копия БД в
+  /var/backups/notes-webapp/notes-pre-upgrade-<дата>-<pid>.db с проверкой PRAGMA
+  integrity_check;
+- сохраняются /etc/notes-webapp/notes.env, БД (NOTES_DB / DB_PATH), пользователи и текущая
+  конфигурация Caddy/прокси;
+- при ошибке запуска сервиса, Caddy или fail2ban выполняется автоматический откат кода,
+  конфигов, правил ufw и самой БД из пред-обновленческого снимка.
+
+Резервное копирование и восстановление
+--------------------------------------
+
+Создать бэкап (через встроенный SQLite Backup API Python, без пакета sqlite3):
+
+    sudo bash backup.sh
+    # или в конкретный файл:
+    sudo bash backup.sh /root/notes-backup.db
+
+Безопасное восстановление из резервной копии (проверяет PRAGMA integrity_check,
+останавливает сервис, сохраняет копию текущей БД, очищает WAL/SHM, атомарно заменяет базу и
+отзывает старые сессии):
+
+    sudo bash restore.sh /root/notes-backup.db
+    # сохранить старые сессии (не рекомендуется):
+    sudo bash restore.sh --keep-sessions /root/notes-backup.db
+
+Удаление
+--------
+
+    # Удалить сервис и код, сохранив БД, бэкапы и notes.env (по умолчанию)
+    sudo bash uninstall.sh
+
+    # Также вернуть прежний Caddyfile (если его создавал install.sh)
+    sudo bash uninstall.sh --restore-caddy
+
+    # Полное удаление вместе с БД, бэкапами, конфигом и пользователем notesapp
+    sudo bash uninstall.sh --purge-data --restore-caddy
+
+Системные пакеты (python3-flask, gunicorn, caddy, fail2ban) при удалении не трогаются.
+
+Пути и настройки
+----------------
+
+  Путь                                  Назначение
+  ------------------------------------  ------------------------
+  /opt/notes-webapp/server, /opt/notes-webapp/public
+      код приложения (только чтение для сервиса)
+  /etc/notes-webapp/notes.env           переменные окружения (0640 root:notesapp)
+  /etc/notes-webapp/examples/           готовые примеры конфигов Caddy и Nginx
+  /var/lib/notes-webapp/notes.db        база SQLite (WAL)
+  /var/backups/notes-webapp/            автоматические и ручные бэкапы (0600 root:root)
+  /usr/local/sbin/notes-admin           CLI управления пользователями
+  /etc/systemd/system/notes-webapp.service
+      systemd-юнит с песочницей
+
+После правки /etc/notes-webapp/notes.env перезапустите сервис: sudo systemctl restart
+notes-webapp.
+
+Основные переменные окружения (notes.env)
+-----------------------------------------
+
+  Переменная        Описание
+  ----------------  ------------------------
+  NOTES_DB          путь к файлу SQLite (по умолчанию /var/lib/notes-webapp/notes.db)
+  NOTES_PUBLIC_DIR  каталог статики (public/)
+  COOKIE_SECURE     1 — cookie всегда __Host-notes_sid; Secure (для HTTPS, который
+                    обеспечивает прокси; plain cookie отклоняется), 0 — для локального HTTP
+  TRUST_PROXY       1 — доверять X-Forwarded-For/Proto/Prefix от локального reverse proxy.
+                    Включать только когда Gunicorn слушает 127.0.0.1 за своим прокси на этом
+                    же хосте
+  NOTES_PORT        порт на 127.0.0.1 (используется при --upgrade)
+  NOTES_MODE        caddy, proxy или local (используется при --upgrade)
+  NOTES_SUBPATH     подпуть, например /notes, либо пусто для корня /
+
+Безопасность
+------------
+
+- Пароли хранятся в виде scrypt-хэшей (werkzeug.security); для несуществующих логинов
+  выполняется эквивалентная проверка DUMMY_HASH.
+- Сессии: случайный токен (secrets.token_urlsafe(32)), в БД хранится только SHA-256, срок 30
+  дней.
+- session_gen: при смене/сбросе пароля все старые сессии мгновенно отзываются.
+- CSRF-защита: все изменяющие запросы к /api/* требуют заголовок X-Requested-With:
+  notes-webapp; CORS выключен.
+- Ограничение частоты: 15 неудачных попыток входа / смены пароля за 15 минут с одного IPv4
+  или подсети IPv6 /64, плюс 30 неудачных попыток за 15 минут на логин и 60 непустых
+  поисковых запросов в минуту (429 RATE_LIMITED), а также ограничение параллельных
+  scrypt-операций. В режимах caddy и proxy дополнительно подключается fail2ban (если
+  установлен или указан --with-fail2ban).
+- Жёсткая изоляция systemd: ProtectSystem=strict, ProtectHome=yes, PrivateUsers=yes,
+  MemoryMax=200M, запрет привилегий и лишних syscalls.
+- Проверка путей статики (realpath, защита от traversal, скрытых файлов, NT ADS и
+  симлинков), заголовки CSP, X-Frame-Options: DENY, nosniff, Referrer-Policy: same-origin.
+
+Диагностика и частые вопросы
+----------------------------
+
+- Проверить статус и логи сервиса:
+      sudo systemctl status notes-webapp
+      journalctl -u notes-webapp -n 100 --no-pager
+- Проверить локальный ответ бэкенда (код 401 означает, что сервер запущен и работает
+  корректно):
+      curl -i http://127.0.0.1:8081/api/auth/me
+- После входа сразу выбрасывает обратно на форму входа: проверьте, что при работе по
+  обычному HTTP без TLS в /etc/notes-webapp/notes.env стоит COOKIE_SECURE=0 (браузер не
+  отправляет Secure-cookie по HTTP). Для HTTPS должно быть COOKIE_SECURE=1.
+- Caddy не выдаёт сертификат для домена: проверьте DNS A/AAAA запись домена, открытость
+  портов 80/tcp и 443/tcp в фаерволе и логи journalctl -u caddy -n 100 --no-pager.
+- На сервере уже работает свой Nginx или Caddy: используйте --mode proxy и подключите
+  подходящий готовый пример из /etc/notes-webapp/examples/.
+
+Локальный запуск для разработки / проверки
+------------------------------------------
+
+[Linux / macOS]
+
+    python3 -m venv .venv
+    .venv/bin/python -m pip install -r requirements.txt
+    .venv/bin/python server/manage.py create-user alice --gen-password
+    .venv/bin/python server/wsgi.py
+
+[Windows (PowerShell)]
+
+    python -m venv .venv
+    .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+    .\.venv\Scripts\python.exe server\manage.py create-user alice --gen-password
+    .\.venv\Scripts\python.exe server\wsgi.py
+
+Откройте http://127.0.0.1:8081/. База создастся автоматически в data/notes.db.
+
+Запуск автотестов:
+
+    .venv/bin/python -m unittest discover -s tests -v

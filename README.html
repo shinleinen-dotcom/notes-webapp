@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Notes &amp; ToDo (Standalone) — v1.0.0</title>
+  <style>
+:root {
+  --bg: #f4f6fa;
+  --surface: #ffffff;
+  --surface-alt: #f8f9fc;
+  --text: #1a202c;
+  --muted: #5b6475;
+  --border: #dfe4ee;
+  --accent: #2563eb;
+  --accent-soft: #eaf1ff;
+  --code-bg: #eef2f8;
+  --pre-bg: #151923;
+  --pre-text: #e6edf7;
+  --quote-bg: #fff8eb;
+  --quote-border: #d97706;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f131b;
+    --surface: #171c27;
+    --surface-alt: #1d2432;
+    --text: #e6ebf5;
+    --muted: #9aa6bd;
+    --border: #2a3346;
+    --accent: #60a5fa;
+    --accent-soft: #1b2a44;
+    --code-bg: #232b3b;
+    --pre-bg: #0b0e14;
+    --pre-text: #e6edf7;
+    --quote-bg: #261e12;
+    --quote-border: #f59e0b;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Ubuntu, "Noto Sans", sans-serif;
+  line-height: 1.65;
+  background: var(--bg);
+  color: var(--text);
+}
+.layout {
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 28px 20px 56px;
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+.toc {
+  position: sticky;
+  top: 20px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px;
+  font-size: 0.9rem;
+}
+.toc-title {
+  margin: 0 0 10px;
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+.toc ul { list-style: none; margin: 0; padding: 0; }
+.toc li { margin: 5px 0; }
+.toc a {
+  color: var(--text);
+  text-decoration: none;
+  display: block;
+  padding: 3px 6px;
+  border-radius: 6px;
+}
+.toc a:hover { background: var(--accent-soft); color: var(--accent); }
+.doc {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 32px 36px;
+  min-width: 0;
+}
+h1 { margin-top: 0; font-size: 1.9rem; line-height: 1.25; }
+h2 {
+  margin-top: 2.1rem;
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid var(--border);
+  font-size: 1.35rem;
+  scroll-margin-top: 16px;
+}
+h3 { margin-top: 1.4rem; font-size: 1.08rem; color: var(--text); }
+p { margin: 0.75rem 0; }
+ul, ol { padding-left: 1.4rem; margin: 0.65rem 0; }
+li { margin: 0.35rem 0; }
+code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 0.9em;
+  background: var(--code-bg);
+  padding: 0.12em 0.38em;
+  border-radius: 5px;
+}
+pre {
+  background: var(--pre-bg);
+  color: var(--pre-text);
+  padding: 14px 16px;
+  border-radius: 10px;
+  overflow-x: auto;
+  line-height: 1.48;
+  margin: 0.85rem 0;
+}
+pre code { background: transparent; padding: 0; color: inherit; font-size: 0.88em; }
+blockquote {
+  margin: 1rem 0;
+  padding: 12px 16px;
+  background: var(--quote-bg);
+  border-left: 4px solid var(--quote-border);
+  border-radius: 0 8px 8px 0;
+}
+.table-wrap { overflow-x: auto; margin: 1rem 0; }
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.94rem;
+}
+th, td {
+  text-align: left;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  vertical-align: top;
+}
+th { background: var(--surface-alt); font-weight: 600; }
+.meta-bar {
+  display: inline-block;
+  font-size: 0.82rem;
+  color: var(--accent);
+  background: var(--accent-soft);
+  padding: 2px 10px;
+  border-radius: 999px;
+  margin-bottom: 10px;
+  font-weight: 600;
+}
+@media (max-width: 860px) {
+  .layout { grid-template-columns: 1fr; padding: 14px; }
+  .toc { position: static; }
+  .doc { padding: 20px 18px; }
+}
+@media print {
+  body { background: #fff; color: #000; }
+  .layout { display: block; max-width: none; padding: 0; }
+  .toc { display: none; }
+  .doc { border: none; padding: 0; }
+  pre { background: #f5f5f5; color: #111; border: 1px solid #ccc; }
+}
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <nav class="toc" aria-label="Содержание">
+      <p class="toc-title">Содержание</p>
+      <ul><li><a href="#возможности">Возможности</a></li><li><a href="#проверка-архива-и-быстрая-установка-ubuntu-24-04-debian-13-systemd">Проверка архива и быстрая установка (Ubuntu 24.04+ / Debian 13+, systemd)</a></li><li><a href="#управление-пользователями-notes-admin">Управление пользователями (notes-admin)</a></li><li><a href="#обновление-без-потери-данных">Обновление без потери данных</a></li><li><a href="#резервное-копирование-и-восстановление">Резервное копирование и восстановление</a></li><li><a href="#удаление">Удаление</a></li><li><a href="#пути-и-настройки">Пути и настройки</a></li><li><a href="#основные-переменные-окружения-notes-env">Основные переменные окружения (notes.env)</a></li><li><a href="#безопасность">Безопасность</a></li><li><a href="#диагностика-и-частые-вопросы">Диагностика и частые вопросы</a></li><li><a href="#локальный-запуск-для-разработки-проверки">Локальный запуск для разработки / проверки</a></li></ul>
+    </nav>
+    <main class="doc">
+      <div class="meta-bar">Standalone v1.0.0</div>
+      <h1>Notes &amp; ToDo (Standalone) — v1.0.0</h1>
+      <p>Автономный дистрибутив веб-приложения для текстовых заметок и двухколоночных списков ToDo («Сделать» ⇄ «Готово») с группами пунктов, общим доступом, личным справочником контактов и светлой/тёмной темой.</p>
+      <p>Репозиторий: <code>https://github.com/shinleinen-dotcom/notes-webapp</code> (лицензия MIT, см. <code>LICENSE</code>). Документация в комплекте доступна в трёх форматах: <code>README.md</code>, <code>README.txt</code> и <code>README.html</code>.</p>
+      <ul><li><strong>Бэкенд:</strong> Python 3 + Flask + Gunicorn + SQLite (WAL с автоматическими миграциями).</li><li><strong>Фронтенд:</strong> чистое SPA (<code>public/</code>) на ES-модулях без этапа сборки.</li><li><strong>Поддерживаемые системы (<code>install.sh</code>):</strong> Ubuntu 24.04+ и Debian 13+ (<code>systemd</code>, <code>python3</code> должен быть установлен до запуска). Используются только системные apt-пакеты <code>python3-flask</code> (с <code>python3-werkzeug &gt;= 2.3</code> для <code>scrypt</code>) и <code>gunicorn</code> (опционально <code>caddy</code> и <code>fail2ban</code>). Debian 12 со штатным <code>apt</code> не поддерживается (Werkzeug 2.2.2 без <code>scrypt</code>) и явно отклоняется до внесения изменений.</li><li><strong>Управление пользователями:</strong> только администратором сервера через CLI <code>sudo notes-admin</code>. Самостоятельной регистрации нет; при первом входе требуется сменить временный пароль.</li></ul>
+      <h2 id="возможности">Возможности</h2>
+      <ul><li>Текстовые заметки и списки ToDo с двумя колонками («Сделать» и «Готово»), переносом стрелками и переупорядочиванием пунктов внутри колонки.</li><li>16 встроенных групп пунктов ToDo с 3D-иконками (включая «Гастрономия» и «Прочее»), пользовательские группы с автоматическим подбором уникальных цветов, фильтрация по группе и список 5 последних использованных групп.</li><li>Опциональные количества в пунктах ToDo: диалог переноса с кнопками <code>−</code>/<code>+</code>, автоматический пересчёт остатка, возврат пункта при обнулении, суммирование дубликатов при добавлении и при массовых операциях.</li><li>Закрепление заметок (личное для получателей), цветовые метки, поиск без учёта регистра (включая кириллицу) по заголовку, тексту, пунктам, названиям групп и владельцу.</li><li>Личный справочник контактов и совместный доступ к заметкам с правами <code>read</code> (только чтение) и <code>write</code> (чтение и изменение).</li><li>Светлая и тёмная тема с защитой от принудительной инверсии цветов (Auto-Dark) в мобильных браузерах.</li></ul>
+      <h2 id="проверка-архива-и-быстрая-установка-ubuntu-24-04-debian-13-systemd">Проверка архива и быстрая установка (Ubuntu 24.04+ / Debian 13+, systemd)</h2>
+      <p>Установка из GitHub-репозитория:</p>
+      <pre><code class="lang-bash">git clone https://github.com/shinleinen-dotcom/notes-webapp.git
+cd notes-webapp
+
+# Вариант А: с доменом (авто-HTTPS Let&#x27;s Encrypt, порт и ufw настроятся сами, создастся admin)
+sudo bash install.sh -y --domain notes.example.com
+
+# Вариант Б: вообще без параметров (сам определит IP или существующий Nginx/Caddy, создаст admin)
+sudo bash install.sh -y</code></pre>
+      <p>Или установка из релизного архива (с проверкой контрольной суммы):</p>
+      <pre><code class="lang-bash">sha256sum -c notes-webapp-standalone-1.0.0.tar.gz.sha256
+tar -xzf notes-webapp-standalone-1.0.0.tar.gz
+cd notes-webapp-standalone-1.0.0
+sudo bash install.sh -y --domain notes.example.com</code></pre>
+      <p>Или запустите интерактивно (<code>sudo bash install.sh</code>) — достаточно 3 раза нажать <code>Enter</code> (режим, домен/IP, логин первого пользователя) либо ввести свои значения. Внутренний порт (<code>8081</code> или первый свободный), фаервол <code>ufw</code> (если включён) и временный пароль настраиваются автоматически.</p>
+      <p>Поддерживаются 3 режима работы:</p>
+      <ol><li><strong>Автоматический HTTPS через Caddy (<code>--mode caddy</code>, включается автоматически при <code>--domain</code> / <code>--ip</code>)</strong><ul><li>Для <strong>домена</strong> (<code>--domain notes.example.com</code>): Caddy запускает выпуск и автопродление сертификата Let&#x27;s Encrypt асинхронно после старта (проверить статус: <code>journalctl -u caddy -n 50 --no-pager</code>). По умолчанию используются TCP-порты <code>443</code> и <code>80</code> (HTTP-01 и редирект <code>http://</code> → <code>https://</code>); с флагом <code>--no-http</code> отключаются и порт <code>80</code>, и HTTP-01 (остаётся только TCP <code>443</code> и TLS-ALPN-01).</li><li>Для <strong>IP-адреса</strong> (<code>--ip 203.0.113.10</code>): Caddy выпускает самоподписанный сертификат (<code>tls internal</code>) и слушает <strong>только TCP-порт <code>443</code></strong> (порт <code>80</code> не открывается). Браузеры покажут предупреждение, пока сертификат не будет принят вручную или на устройства не будет установлен локальный корневой CA Caddy (<code>/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt</code>). Для доверенного HTTPS без настройки клиентов используйте домен.</li><li>Управляемый Caddy работает с <code>admin off</code> (локальный порт <code>2019</code> закрыт от приложений) и TCP-протоколами <code>h1</code>/<code>h2</code> (без UDP/QUIC).</li><li><strong>Фаервол <code>ufw</code>:</strong> если <code>ufw</code> уже включён (<code>Status: active</code>), установщик <strong>автоматически откроет</strong> только нужные порты (<code>443/tcp</code>, а для домена без <code>--no-http</code> ещё <code>80/tcp</code>). Отключить это можно флагом <code>--no-firewall</code>. Неактивный <code>ufw</code> установщик никогда не включает.</li><li>Установщик не перезапишет чужой <code>/etc/caddy/Caddyfile</code> — при наличии своего Nginx/Caddy или занятого порта <code>443</code> в режиме <code>-y</code> автоматически выбирается <code>proxy</code>. Если на сервере за NAT нет публичного IP, <code>-y</code> без <code>--domain</code>/<code>--ip</code> безопасно выберет <code>local</code>.</li></ul></li><li><strong>За существующим прокси (<code>--mode proxy</code>)</strong><ul><li>Приложение слушает только <code>127.0.0.1:&lt;PORT&gt;</code> с <code>TRUST_PROXY=1</code> и <code>COOKIE_SECURE=1</code> (для HTTPS-прокси; для HTTP укажите <code>--cookie-secure 0</code>).</li><li>Порты <code>80</code> и <code>443</code> не затрагиваются.</li><li>Готовые конфиги с подставленным портом и подпутём создаются в <code>/etc/notes-webapp/examples/</code> (<code>caddy-domain.caddy</code>, <code>caddy-subpath.caddy</code>, <code>nginx-domain.conf</code>, <code>nginx-subpath.conf</code>).</li></ul></li><li><strong>Только локальный HTTP (<code>--mode local</code>)</strong><ul><li>Приложение слушает только <code>127.0.0.1:&lt;PORT&gt;</code> (<code>COOKIE_SECURE=0</code>, <code>TRUST_PROXY=0</code>).</li><li>Удобно для локального Linux или доступа с другого компьютера через SSH-туннель:<pre><code class="lang-bash">ssh -L 8081:127.0.0.1:8081 user@server</code></pre><p>После этого откройте <code>http://127.0.0.1:8081/</code> в браузере.</p></li></ul></li></ol>
+      <h3 id="примеры-неинтерактивной-установки">Примеры неинтерактивной установки</h3>
+      <pre><code class="lang-bash"># Авто-HTTPS по домену (всё автоматом, первый пользователь — admin)
+sudo bash install.sh -y --domain notes.example.com
+
+# Авто-HTTPS по домену только на порту 443 (без порта 80) с именем alice
+sudo bash install.sh -y --domain notes.example.com --no-http --admin-user alice
+
+# Авто-HTTPS по IP (только порт 443, self-signed tls internal) + fail2ban
+sudo bash install.sh -y --ip 203.0.113.10 --with-fail2ban --admin-user alice
+
+# За существующим Nginx/Caddy на подпути /notes/
+sudo bash install.sh -y --mode proxy --subpath /notes --admin-user alice
+
+# Локальный HTTP на порту 8090
+sudo bash install.sh -y --mode local --port 8090 --admin-user alice</code></pre>
+      <h3 id="основные-флаги-install-sh">Основные флаги <code>install.sh</code></h3>
+      <div class="table-wrap"><table><thead><tr><th>Флаг</th><th>Назначение</th></tr></thead><tbody><tr><td><code>-y</code>, <code>--yes</code></td><td>быстрая установка/обновление без единого вопроса (автовыбор режима, IP, свободного порта, <code>ufw</code> и пользователя <code>admin</code>)</td></tr><tr><td><code>--mode caddy|proxy|local</code></td><td>явно задать режим веб-сервера / HTTPS</td></tr><tr><td><code>--upgrade</code></td><td>обновить установленную версию с сохранением настроек и БД</td></tr><tr><td><code>--domain DOMAIN</code></td><td>домен для Caddy auto-HTTPS (автоматически включает <code>--mode caddy</code>)</td></tr><tr><td><code>--ip IP</code></td><td>IPv4/IPv6 для Caddy HTTPS на порту <code>443</code> (автоматически включает <code>--mode caddy</code>)</td></tr><tr><td><code>--email EMAIL</code></td><td>опциональный контактный email учётной записи ACME (требует <code>--domain</code>)</td></tr><tr><td><code>--no-http</code></td><td>отключить порт <code>80</code> и ACME HTTP-01 в Caddy (только HTTPS на <code>443</code> / TLS-ALPN-01; для <code>--ip</code> включается автоматически)</td></tr><tr><td><code>--open-firewall</code></td><td>открыть нужные порты Caddy в активном <code>ufw</code> (включено по умолчанию в режиме <code>caddy</code>)</td></tr><tr><td><code>--no-firewall</code></td><td>не изменять правила <code>ufw</code> (при необходимости вывести команды вручную)</td></tr><tr><td><code>--subpath /PATH</code></td><td>публикация по подпути (например <code>/notes</code>; <code>/</code> или пусто — корень сайта)</td></tr><tr><td><code>--port PORT</code></td><td>порт Gunicorn на <code>127.0.0.1</code> (<code>1024–65535</code>; по умолчанию автовыбор с <code>8081</code>)</td></tr><tr><td><code>--cookie-secure 0|1</code></td><td>переопределить <code>COOKIE_SECURE</code> (по умолчанию <code>1</code> для <code>caddy</code>/<code>proxy</code>, <code>0</code> для <code>local</code>)</td></tr><tr><td><code>--with-fail2ban</code></td><td>установить и настроить <code>fail2ban</code> (игнорируется в режиме <code>local</code>; эффективно при прокси на том же узле)</td></tr><tr><td><code>--admin-user USERNAME</code></td><td>логин первого пользователя при пустой БД (в режиме <code>-y</code> по умолчанию <code>admin</code>)</td></tr><tr><td><code>--admin-password-stdin</code></td><td>прочитать пароль первого пользователя из <code>stdin</code> (требует <code>--admin-user</code>)</td></tr><tr><td><code>--skip-user</code></td><td>не создавать первого пользователя при установке</td></tr><tr><td><code>--non-interactive</code></td><td>не задавать интерактивные вопросы (вернуть ошибку при нехватке флагов; без <code>-y</code> и <code>--admin-user</code> первый пользователь не создаётся)</td></tr></tbody></table></div>
+      <p>Полная справка: <code>bash install.sh --help</code>.</p>
+      <h2 id="управление-пользователями-notes-admin">Управление пользователями (<code>notes-admin</code>)</h2>
+      <pre><code class="lang-bash">sudo notes-admin list
+sudo notes-admin create-user alice --gen-password      # сгенерирует временный пароль
+sudo notes-admin create-user bob                       # спросит пароль скрыто (getpass)
+sudo notes-admin reset-password alice --gen-password   # сбросит пароль и отзовёт все сессии
+sudo notes-admin delete-user bob                       # удалит пользователя и все его заметки</code></pre>
+      <p>Также поддерживаются флаги <code>--password-stdin</code> (для <code>create-user</code> / <code>reset-password</code>) и <code>--yes</code> (для <code>delete-user</code>).</p>
+      <blockquote>При первом входе по временному паролю все операции с заметками и контактами заблокированы до смены пароля.</blockquote>
+      <h2 id="обновление-без-потери-данных">Обновление без потери данных</h2>
+      <p>Распакуйте новую версию архива и выполните:</p>
+      <pre><code class="lang-bash">sudo bash install.sh --upgrade</code></pre>
+      <p>(Или просто <code>sudo bash install.sh</code> — существующая установка определяется автоматически.)</p>
+      <p>Перед обновлением автоматически:</p>
+      <ul><li>проверяется совместимость зависимостей и валидность подготовленного <code>Caddyfile</code> до изменения рабочих файлов;</li><li>сервис кратковременно останавливается и создаётся консистентная резервная копия БД в <code>/var/backups/notes-webapp/notes-pre-upgrade-&lt;дата&gt;-&lt;pid&gt;.db</code> с проверкой <code>PRAGMA integrity_check</code>;</li><li>сохраняются <code>/etc/notes-webapp/notes.env</code>, БД (<code>NOTES_DB</code> / <code>DB_PATH</code>), пользователи и текущая конфигурация Caddy/прокси;</li><li>при ошибке запуска сервиса, Caddy или fail2ban выполняется автоматический откат кода, конфигов, правил <code>ufw</code> и самой БД из пред-обновленческого снимка.</li></ul>
+      <h2 id="резервное-копирование-и-восстановление">Резервное копирование и восстановление</h2>
+      <p>Создать бэкап (через встроенный SQLite Backup API Python, без пакета <code>sqlite3</code>):</p>
+      <pre><code class="lang-bash">sudo bash backup.sh
+# или в конкретный файл:
+sudo bash backup.sh /root/notes-backup.db</code></pre>
+      <p>Безопасное восстановление из резервной копии (проверяет <code>PRAGMA integrity_check</code>, останавливает сервис, сохраняет копию текущей БД, очищает WAL/SHM, атомарно заменяет базу и отзывает старые сессии):</p>
+      <pre><code class="lang-bash">sudo bash restore.sh /root/notes-backup.db
+# сохранить старые сессии (не рекомендуется):
+sudo bash restore.sh --keep-sessions /root/notes-backup.db</code></pre>
+      <h2 id="удаление">Удаление</h2>
+      <pre><code class="lang-bash"># Удалить сервис и код, сохранив БД, бэкапы и notes.env (по умолчанию)
+sudo bash uninstall.sh
+
+# Также вернуть прежний Caddyfile (если его создавал install.sh)
+sudo bash uninstall.sh --restore-caddy
+
+# Полное удаление вместе с БД, бэкапами, конфигом и пользователем notesapp
+sudo bash uninstall.sh --purge-data --restore-caddy</code></pre>
+      <p>Системные пакеты (<code>python3-flask</code>, <code>gunicorn</code>, <code>caddy</code>, <code>fail2ban</code>) при удалении не трогаются.</p>
+      <h2 id="пути-и-настройки">Пути и настройки</h2>
+      <div class="table-wrap"><table><thead><tr><th>Путь</th><th>Назначение</th></tr></thead><tbody><tr><td><code>/opt/notes-webapp/server</code>, <code>/opt/notes-webapp/public</code></td><td>код приложения (только чтение для сервиса)</td></tr><tr><td><code>/etc/notes-webapp/notes.env</code></td><td>переменные окружения (<code>0640 root:notesapp</code>)</td></tr><tr><td><code>/etc/notes-webapp/examples/</code></td><td>готовые примеры конфигов Caddy и Nginx</td></tr><tr><td><code>/var/lib/notes-webapp/notes.db</code></td><td>база SQLite (WAL)</td></tr><tr><td><code>/var/backups/notes-webapp/</code></td><td>автоматические и ручные бэкапы (<code>0600 root:root</code>)</td></tr><tr><td><code>/usr/local/sbin/notes-admin</code></td><td>CLI управления пользователями</td></tr><tr><td><code>/etc/systemd/system/notes-webapp.service</code></td><td>systemd-юнит с песочницей</td></tr></tbody></table></div>
+      <p>После правки <code>/etc/notes-webapp/notes.env</code> перезапустите сервис: <code>sudo systemctl restart notes-webapp</code>.</p>
+      <h2 id="основные-переменные-окружения-notes-env">Основные переменные окружения (<code>notes.env</code>)</h2>
+      <div class="table-wrap"><table><thead><tr><th>Переменная</th><th>Описание</th></tr></thead><tbody><tr><td><code>NOTES_DB</code></td><td>путь к файлу SQLite (по умолчанию <code>/var/lib/notes-webapp/notes.db</code>)</td></tr><tr><td><code>NOTES_PUBLIC_DIR</code></td><td>каталог статики (<code>public/</code>)</td></tr><tr><td><code>COOKIE_SECURE</code></td><td><code>1</code> — cookie всегда <code>__Host-notes_sid; Secure</code> (для HTTPS, который обеспечивает прокси; plain cookie отклоняется), <code>0</code> — для локального HTTP</td></tr><tr><td><code>TRUST_PROXY</code></td><td><code>1</code> — доверять <code>X-Forwarded-For/Proto/Prefix</code> от локального reverse proxy. Включать <strong>только</strong> когда Gunicorn слушает <code>127.0.0.1</code> за своим прокси на этом же хосте</td></tr><tr><td><code>NOTES_PORT</code></td><td>порт на <code>127.0.0.1</code> (используется при <code>--upgrade</code>)</td></tr><tr><td><code>NOTES_MODE</code></td><td><code>caddy</code>, <code>proxy</code> или <code>local</code> (используется при <code>--upgrade</code>)</td></tr><tr><td><code>NOTES_SUBPATH</code></td><td>подпуть, например <code>/notes</code>, либо пусто для корня <code>/</code></td></tr></tbody></table></div>
+      <h2 id="безопасность">Безопасность</h2>
+      <ul><li>Пароли хранятся в виде <code>scrypt</code>-хэшей (<code>werkzeug.security</code>); для несуществующих логинов выполняется эквивалентная проверка <code>DUMMY_HASH</code>.</li><li>Сессии: случайный токен (<code>secrets.token_urlsafe(32)</code>), в БД хранится только SHA-256, срок 30 дней.</li><li><code>session_gen</code>: при смене/сбросе пароля все старые сессии мгновенно отзываются.</li><li>CSRF-защита: все изменяющие запросы к <code>/api/*</code> требуют заголовок <code>X-Requested-With: notes-webapp</code>; CORS выключен.</li><li>Ограничение частоты: 15 неудачных попыток входа / смены пароля за 15 минут с одного IPv4 или подсети IPv6 <code>/64</code>, плюс 30 неудачных попыток за 15 минут на логин и 60 непустых поисковых запросов в минуту (<code>429 RATE_LIMITED</code>), а также ограничение параллельных <code>scrypt</code>-операций. В режимах <code>caddy</code> и <code>proxy</code> дополнительно подключается <code>fail2ban</code> (если установлен или указан <code>--with-fail2ban</code>).</li><li>Жёсткая изоляция <code>systemd</code>: <code>ProtectSystem=strict</code>, <code>ProtectHome=yes</code>, <code>PrivateUsers=yes</code>, <code>MemoryMax=200M</code>, запрет привилегий и лишних syscalls.</li><li>Проверка путей статики (<code>realpath</code>, защита от traversal, скрытых файлов, NT ADS и симлинков), заголовки <code>CSP</code>, <code>X-Frame-Options: DENY</code>, <code>nosniff</code>, <code>Referrer-Policy: same-origin</code>.</li></ul>
+      <h2 id="диагностика-и-частые-вопросы">Диагностика и частые вопросы</h2>
+      <ul><li><strong>Проверить статус и логи сервиса:</strong><pre><code class="lang-bash">sudo systemctl status notes-webapp
+journalctl -u notes-webapp -n 100 --no-pager</code></pre></li><li><strong>Проверить локальный ответ бэкенда</strong> (код <code>401</code> означает, что сервер запущен и работает корректно):<pre><code class="lang-bash">curl -i http://127.0.0.1:8081/api/auth/me</code></pre></li><li><strong>После входа сразу выбрасывает обратно на форму входа:</strong> проверьте, что при работе по обычному HTTP без TLS в <code>/etc/notes-webapp/notes.env</code> стоит <code>COOKIE_SECURE=0</code> (браузер не отправляет <code>Secure</code>-cookie по HTTP). Для HTTPS должно быть <code>COOKIE_SECURE=1</code>.</li><li><strong>Caddy не выдаёт сертификат для домена:</strong> проверьте DNS A/AAAA запись домена, открытость портов <code>80/tcp</code> и <code>443/tcp</code> в фаерволе и логи <code>journalctl -u caddy -n 100 --no-pager</code>.</li><li><strong>На сервере уже работает свой Nginx или Caddy:</strong> используйте <code>--mode proxy</code> и подключите подходящий готовый пример из <code>/etc/notes-webapp/examples/</code>.</li></ul>
+      <h2 id="локальный-запуск-для-разработки-проверки">Локальный запуск для разработки / проверки</h2>
+      <h3 id="linux-macos">Linux / macOS</h3>
+      <pre><code class="lang-bash">python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python server/manage.py create-user alice --gen-password
+.venv/bin/python server/wsgi.py</code></pre>
+      <h3 id="windows-powershell">Windows (PowerShell)</h3>
+      <pre><code class="lang-powershell">python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe server\manage.py create-user alice --gen-password
+.\.venv\Scripts\python.exe server\wsgi.py</code></pre>
+      <p>Откройте <code>http://127.0.0.1:8081/</code>. База создастся автоматически в <code>data/notes.db</code>.</p>
+      <p>Запуск автотестов:</p>
+      <pre><code class="lang-bash">.venv/bin/python -m unittest discover -s tests -v</code></pre>
+    </main>
+  </div>
+</body>
+</html>

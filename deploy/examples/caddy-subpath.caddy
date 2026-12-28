@@ -1,0 +1,11 @@
+# Example snippet for an existing Caddy site block: mount notes-webapp at https://<site>@SUBPATH@/
+# Paste these blocks inside your existing `example.com { ... }` block.
+redir @SUBPATH@ @SUBPATH@/ 308
+
+handle @SUBPATH@/* {
+	uri strip_prefix @SUBPATH@
+	reverse_proxy 127.0.0.1:@PORT@ {
+		header_up X-Forwarded-Prefix @SUBPATH@
+		header_down -Via
+	}
+}

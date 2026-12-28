@@ -1,0 +1,14 @@
+# Example Caddyfile for notes-webapp (dedicated domain or subdomain)
+# Replace notes.example.com with your domain and point its DNS A/AAAA record to this server.
+# Open TCP ports 80 and 443 in your firewall.
+notes.example.com {
+	encode gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+	reverse_proxy 127.0.0.1:@PORT@ {
+		header_up -X-Forwarded-Prefix
+		header_down -Via
+	}
+}

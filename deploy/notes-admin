@@ -1,0 +1,31 @@
+#!/bin/bash
+# notes-webapp admin CLI:
+#   sudo notes-admin list
+#   sudo notes-admin create-user USER [--gen-password|--password-stdin]
+#   sudo notes-admin reset-password USER [--gen-password|--password-stdin]
+#   sudo notes-admin delete-user USER [--yes]
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+[ "$(id -u)" -eq 0 ] || { echo "run with sudo" >&2; exit 1; }
+cd /opt/notes-webapp/server
+
+# Read NOTES_DB / DB_PATH from notes.env via Python (never `source` an env file as root).
+NOTES_ENV=/etc/notes-webapp/notes.env
+ENV_NOTES_DB=""
+if [ -f "$NOTES_ENV" ]; then
+    ENV_NOTES_DB=$(/usr/bin/python3 -I -c '
+import sys
+sys.path.insert(0, "/opt/notes-webapp/server")
+import envfile
+d = envfile.parse_env_file(sys.argv[1])
+print(d.get("NOTES_DB") or d.get("DB_PATH") or "")
+' "$NOTES_ENV")
+fi
+
+EFFECTIVE_NOTES_DB=${NOTES_DB:-${ENV_NOTES_DB:-/var/lib/notes-webapp/notes.db}}
+case "$EFFECTIVE_NOTES_DB" in
+    /*) ;;
+    *) echo "error: database path must be absolute: $EFFECTIVE_NOTES_DB" >&2; exit 1 ;;
+esac
+exec runuser -u notesapp -- /usr/bin/env "NOTES_DB=$EFFECTIVE_NOTES_DB" /usr/bin/python3 -I /opt/notes-webapp/server/manage.py "$@"

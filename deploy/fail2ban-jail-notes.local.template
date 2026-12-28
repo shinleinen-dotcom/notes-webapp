@@ -1,0 +1,9 @@
+# notes-webapp login brute-force protection
+[notes-webapp]
+enabled = true
+port    = @F2B_PORTS@
+filter  = notes-webapp
+backend = systemd
+maxretry = 10
+findtime = 15m
+bantime  = 1h

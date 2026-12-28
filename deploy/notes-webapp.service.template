@@ -1,0 +1,46 @@
+[Unit]
+Description=notes-webapp (Notes & ToDo web app)
+After=network.target
+
+[Service]
+User=notesapp
+Group=notesapp
+EnvironmentFile=/etc/notes-webapp/notes.env
+WorkingDirectory=/opt/notes-webapp/server
+ExecStart=@GUNICORN_BIN@ --config /opt/notes-webapp/server/gunicorn.conf.py --workers 1 --threads 4 --bind 127.0.0.1:@PORT@ @FORWARDED_ARG@ --error-logfile - wsgi:app
+Restart=on-failure
+RestartSec=3
+StateDirectory=notes-webapp
+StateDirectoryMode=0700
+@EXTRA_RW_PATHS@UMask=0077
+MemoryMax=200M
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+# gunicorn workers call setgroups()/fchown() on start; harmless without capabilities
+SystemCallFilter=@setuid @chown
+SystemCallErrorNumber=EPERM
+ProtectProc=invisible
+ProcSubset=pid
+PrivateUsers=yes
+RemoveIPC=yes
+
+[Install]
+WantedBy=multi-user.target
