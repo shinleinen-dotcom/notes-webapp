@@ -259,7 +259,7 @@ fi
 [ "$(id -u)" -eq 0 ] || { echo "error: run with sudo" >&2; exit 1; }
 
 SRC=$(cd "$(dirname "$0")" && pwd)
-for req in server/app.py server/backup.py server/envfile.py server/manage.py public/index.html deploy/notes-admin deploy/notes-backup deploy/notes-backup.service deploy/notes-backup.timer deploy/backup.env.template deploy/notes-webapp.service.template deploy/notes.env.template; do
+for req in server/app.py server/backup.py server/envfile.py server/manage.py public/index.html deploy/notes-admin deploy/notes-backup deploy/notes-backup.service.template deploy/notes-backup.timer deploy/backup.env.template deploy/notes-webapp.service.template deploy/notes.env.template; do
     [ -f "$SRC/$req" ] || { echo "error: missing $req in $SRC" >&2; exit 1; }
 done
 if [ -n "$(find "$SRC/public" "$SRC/server" "$SRC/deploy" -type l -print -quit)" ]; then
@@ -285,7 +285,7 @@ read_existing_env() {
 import sys
 sys.path.insert(0, sys.argv[1])
 import envfile
-print(envfile.parse_env_file(sys.argv[2]).get(sys.argv[3], sys.argv[4]))
+print(envfile.parse_env_file(sys.argv[2], strict=True).get(sys.argv[3], sys.argv[4]))
 ' "$SRC/server" "$ENV_FILE" "$1" "$2"
 }
 
@@ -298,9 +298,15 @@ read_existing_db() {
 import sys
 sys.path.insert(0, sys.argv[1])
 import envfile
-d = envfile.parse_env_file(sys.argv[2])
+d = envfile.parse_env_file(sys.argv[2], strict=True)
 print(d.get("NOTES_DB") or d.get("DB_PATH") or "/var/lib/notes-webapp/notes.db")
 ' "$SRC/server" "$ENV_FILE"
+}
+
+is_service_stopped() {
+    local state
+    state=$(systemctl show -p ActiveState --value "$1" 2>/dev/null || true)
+    [ "$state" = "inactive" ] || [ "$state" = "failed" ]
 }
 
 IS_TTY=0
@@ -562,6 +568,10 @@ if printf '%s' "$EFFECTIVE_DB_DIR" | grep -Eq '[[:space:]]'; then
     echo "error: database directory path must not contain whitespace: $EFFECTIVE_DB_DIR" >&2
     exit 1
 fi
+if [ -L /etc/notes-webapp/backup.env ]; then
+    echo "error: /etc/notes-webapp/backup.env must not be a symlink" >&2
+    exit 1
+fi
 
 # Check Caddyfile ownership and port 443 collision BEFORE mutating host state.
 CONFIGURE_CADDY=0
@@ -769,6 +779,12 @@ BACKUP_UNIT_HAD_SVC=0
 BACKUP_UNIT_HAD_TMR=0
 BACKUP_SVC_BAK=""
 BACKUP_TMR_BAK=""
+BACKUP_ENV_CREATED=0
+MANAGED_UFW_MODIFIED=0
+MANAGED_UFW_HAD_FILE=0
+MANAGED_UFW_BAK=""
+UFW_TMP=""
+HAD_DB=0
 CADDY_MODIFIED=0
 CADDY_HAD_FILE=0
 CADDY_BAK_TMP=""
@@ -802,6 +818,8 @@ cleanup_temp_backups() {
     [ -n "$BACKUP_CLI_BAK" ] && rm -f "$BACKUP_CLI_BAK" || true
     [ -n "$BACKUP_SVC_BAK" ] && rm -f "$BACKUP_SVC_BAK" || true
     [ -n "$BACKUP_TMR_BAK" ] && rm -f "$BACKUP_TMR_BAK" || true
+    [ -n "$MANAGED_UFW_BAK" ] && rm -f "$MANAGED_UFW_BAK" || true
+    [ -n "$UFW_TMP" ] && rm -f "$UFW_TMP" || true
     [ -n "$CADDY_BAK_TMP" ] && rm -f "$CADDY_BAK_TMP" || true
     [ -n "$F2B_FILTER_BAK" ] && rm -f "$F2B_FILTER_BAK" || true
     [ -n "$F2B_JAIL_BAK" ] && rm -f "$F2B_JAIL_BAK" || true
@@ -862,6 +880,13 @@ on_exit() {
                 ufw delete allow "$p" >/dev/null 2>&1 || rb_err=1
             done
         fi
+        if [ "$MANAGED_UFW_MODIFIED" -eq 1 ]; then
+            if [ "$MANAGED_UFW_HAD_FILE" -eq 1 ] && [ -n "$MANAGED_UFW_BAK" ] && [ -f "$MANAGED_UFW_BAK" ]; then
+                cp -a "$MANAGED_UFW_BAK" /etc/notes-webapp/.managed-ufw || rb_err=1
+            else
+                rm -f /etc/notes-webapp/.managed-ufw || rb_err=1
+            fi
+        fi
         if [ "$CADDY_MODIFIED" -eq 1 ]; then
             if [ "$CADDY_HAD_FILE" -eq 1 ] && [ -n "$CADDY_BAK_TMP" ] && [ -f "$CADDY_BAK_TMP" ]; then
                 cp -a "$CADDY_BAK_TMP" "$CADDYFILE" || rb_err=1
@@ -914,6 +939,9 @@ on_exit() {
             fi
             systemctl daemon-reload >/dev/null 2>&1 || rb_err=1
         fi
+        if [ "$BACKUP_ENV_CREATED" -eq 1 ]; then
+            rm -f "$BACKUP_ENV_FILE" || rb_err=1
+        fi
         if [ "$ENV_MODIFIED" -eq 1 ]; then
             if [ "$ENV_HAD_FILE" -eq 1 ] && [ -n "$ENV_BAK" ] && [ -f "$ENV_BAK" ]; then
                 cp -a "$ENV_BAK" "$ENV_FILE" || rb_err=1
@@ -951,12 +979,15 @@ on_exit() {
                 rm -rf /opt/notes-webapp/server || rb_err=1
             fi
         fi
-        if [ "$DB_MAY_BE_MIGRATED" -eq 1 ] && [ -n "$BACKUP_FILE" ] && [ -f "$BACKUP_FILE" ]; then
-            if systemctl is-active --quiet notes-webapp; then
-                echo "warning: notes-webapp is still running; skipping automatic DB restore (backup kept at $BACKUP_FILE)" >&2
+        if [ "$DB_MAY_BE_MIGRATED" -eq 1 ]; then
+            if ! is_service_stopped notes-webapp; then
+                echo "warning: notes-webapp is not confirmed stopped; skipping automatic DB rollback" >&2
+                [ -n "$BACKUP_FILE" ] && echo "  pre-upgrade backup kept at $BACKUP_FILE" >&2
                 rb_err=1
-            else
+            elif [ "$HAD_DB" -eq 1 ] && [ -n "$BACKUP_FILE" ] && [ -f "$BACKUP_FILE" ]; then
                 restore_db_from_backup || rb_err=1
+            elif [ "$HAD_DB" -eq 0 ] && [ -f "$EFFECTIVE_DB" ]; then
+                runuser -u notesapp -- rm -f "$EFFECTIVE_DB" "${EFFECTIVE_DB}-wal" "${EFFECTIVE_DB}-shm" "${EFFECTIVE_DB}-journal" || rb_err=1
             fi
         fi
         if [ "$WAS_ACTIVE" -eq 1 ]; then
@@ -979,13 +1010,14 @@ trap 'exit 143' TERM
 # --- Pre-upgrade DB snapshot (streamed over pipe from notesapp -> root-owned 0600 file; zero root ops in DB_DIR)
 if [ "$WAS_ACTIVE" -eq 1 ]; then
     systemctl stop notes-webapp
-    if systemctl is-active --quiet notes-webapp; then
-        echo "error: failed to stop running notes-webapp before upgrade backup" >&2
+    if ! is_service_stopped notes-webapp; then
+        echo "error: failed to confirm notes-webapp stopped before upgrade backup" >&2
         exit 1
     fi
 fi
 
 if [ -f "$EFFECTIVE_DB" ]; then
+    HAD_DB=1
     if [ ! -d /var/backups/notes-webapp ]; then
         install -d -m 0700 -o root -g root /var/backups/notes-webapp
     fi
@@ -1204,12 +1236,25 @@ if [ -f "$BACKUP_TMR_FILE" ]; then
     cp -a "$BACKUP_TMR_FILE" "$BACKUP_TMR_BAK"
 fi
 BACKUP_UNIT_MODIFIED=1
-install -m 0644 "$SRC/deploy/notes-backup.service" "$BACKUP_SVC_FILE"
+render_template "$SRC/deploy/notes-backup.service.template" "$BACKUP_SVC_FILE" \
+    "@EXTRA_RW_PATHS@=$EXTRA_RW_PATHS"
+chmod 0644 "$BACKUP_SVC_FILE"
 install -m 0644 "$SRC/deploy/notes-backup.timer" "$BACKUP_TMR_FILE"
-sed -i 's/\r$//' "$BACKUP_SVC_FILE" "$BACKUP_TMR_FILE"
-if [ ! -e "$BACKUP_ENV_FILE" ]; then
+sed -i 's/\r$//' "$BACKUP_TMR_FILE"
+if [ ! -e "$BACKUP_ENV_FILE" ] && [ ! -L "$BACKUP_ENV_FILE" ]; then
     install -m 0600 -o root -g root "$SRC/deploy/backup.env.template" "$BACKUP_ENV_FILE"
     sed -i 's/\r$//' "$BACKUP_ENV_FILE"
+    BACKUP_ENV_CREATED=1
+elif [ -L "$BACKUP_ENV_FILE" ]; then
+    echo "error: $BACKUP_ENV_FILE must not be a symlink" >&2
+    exit 1
+else
+    "$PY_BIN" -I -c '
+import sys
+sys.path.insert(0, "/opt/notes-webapp/server")
+import envfile
+envfile.enforce_perms(sys.argv[1], mode=0o600, owner="root", group="root")
+' "$BACKUP_ENV_FILE"
 fi
 
 EXAMPLES_DIR=/etc/notes-webapp/examples
@@ -1326,20 +1371,34 @@ systemctl restart notes-webapp
 
 ok=0
 for i in $(seq 1 30); do
-    code=$("$PY_BIN" -I -c '
-import sys, urllib.error, urllib.request
+    svc_state=$(systemctl show -p ActiveState --value notes-webapp 2>/dev/null || true)
+    if [ "$svc_state" = "active" ]; then
+        probe_ok=$("$PY_BIN" -I -c '
+import json, sys, urllib.error, urllib.request
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 try:
     opener.open(f"http://127.0.0.1:{sys.argv[1]}/api/auth/me", timeout=2)
-    print(200)
+    print(0)
 except urllib.error.HTTPError as e:
-    print(e.code)
+    try:
+        body = e.read(4096).decode("utf-8", "replace")
+    finally:
+        e.close()
+    if e.code == 401:
+        try:
+            data = json.loads(body)
+            print(1 if isinstance(data, dict) and data.get("code") == "UNAUTHORIZED" else 0)
+        except ValueError:
+            print(0)
+    else:
+        print(0)
 except Exception:
     print(0)
 ' "$PORT" 2>/dev/null || echo 0)
-    if [ "$code" = 401 ]; then
-        ok=1
-        break
+        if [ "$probe_ok" = 1 ]; then
+            ok=1
+            break
+        fi
     fi
     sleep 1
 done
@@ -1413,18 +1472,29 @@ if [ "$F2B_ENABLED" -eq 1 ]; then
     systemctl is-active --quiet fail2ban || { echo "error: fail2ban failed to start; see journalctl -u fail2ban -n 50" >&2; exit 1; }
 fi
 
-# --- Everything validated: disarm rollback, persist managed UFW metadata, clean up staging backups
+# --- Persist managed UFW metadata BEFORE disarming rollback so uninstall never loses track
+if [ "${#UFW_TRACKED_NEW[@]}" -gt 0 ]; then
+    MANAGED_UFW_FILE=/etc/notes-webapp/.managed-ufw
+    if [ -f "$MANAGED_UFW_FILE" ]; then
+        MANAGED_UFW_HAD_FILE=1
+        MANAGED_UFW_BAK=$(mktemp /tmp/notes.managed-ufw.bak.XXXXXX)
+        cp -a "$MANAGED_UFW_FILE" "$MANAGED_UFW_BAK"
+    fi
+    MANAGED_UFW_MODIFIED=1
+    UFW_TMP=$(mktemp /etc/notes-webapp/.managed-ufw.tmp.XXXXXX)
+    chmod 0600 "$UFW_TMP"
+    [ -f "$MANAGED_UFW_FILE" ] && cat "$MANAGED_UFW_FILE" > "$UFW_TMP"
+    for p in "${UFW_TRACKED_NEW[@]}"; do
+        grep -Fxq "$p" "$UFW_TMP" || printf '%s\n' "$p" >> "$UFW_TMP"
+    done
+    mv -f "$UFW_TMP" "$MANAGED_UFW_FILE"
+    UFW_TMP=""
+fi
+
+# --- Everything validated: disarm rollback and clean up staging backups
 ROLLBACK_ACTIVE=0
 if [ "$DISABLE_OLD_CADDY" -eq 1 ] && [ -f "$CADDY_BAK_PERM" ] && [ -f "$CADDYFILE" ]; then
     rm -f "$CADDY_BAK_PERM"
-fi
-if [ "${#UFW_TRACKED_NEW[@]}" -gt 0 ]; then
-    MANAGED_UFW_FILE=/etc/notes-webapp/.managed-ufw
-    touch "$MANAGED_UFW_FILE"
-    chmod 0600 "$MANAGED_UFW_FILE"
-    for p in "${UFW_TRACKED_NEW[@]}"; do
-        grep -Fxq "$p" "$MANAGED_UFW_FILE" || printf '%s\n' "$p" >> "$MANAGED_UFW_FILE"
-    done
 fi
 rm -rf /opt/notes-webapp/server.old /opt/notes-webapp/public.old
 cleanup_temp_backups
@@ -1465,8 +1535,10 @@ echo "notes-webapp installed successfully (mode: $MODE, backend: http://127.0.0.
 [ -n "$BACKUP_FILE" ] && echo "Pre-upgrade DB backup: $BACKUP_FILE"
 if [ "$DO_UPGRADE" -eq 1 ] && is_our_caddyfile; then
     if ! grep -Fq "admin off" "$CADDYFILE" || ! grep -Fq "protocols h1 h2" "$CADDYFILE"; then
-        echo "Note: existing managed $CADDYFILE predates Caddy hardening (admin off / protocols h1 h2)."
-        echo "      Re-run install.sh with --domain <DOMAIN> or --ip <IP> to apply the hardened Caddyfile."
+        echo ""
+        echo "WARNING: --upgrade kept your existing managed $CADDYFILE without Caddy hardening (admin off / protocols h1 h2)."
+        echo "         Apply the hardened Caddyfile now by running:"
+        echo "           sudo bash \"$SRC/install.sh\" --domain <YOUR_DOMAIN>   # or --ip <YOUR_IP>"
     fi
 fi
 if [ "$CONFIGURE_CADDY" -eq 1 ]; then

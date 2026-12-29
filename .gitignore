@@ -6,4 +6,7 @@ data/
 *.db-wal
 *.db-shm
 *.bak
+*.nwbk
+notes.env
+backup.env
 .DS_Store

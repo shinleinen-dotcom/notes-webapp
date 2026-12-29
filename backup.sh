@@ -86,7 +86,7 @@ if [ -f "$NOTES_ENV" ] && [ -f /opt/notes-webapp/server/envfile.py ]; then
 import sys
 sys.path.insert(0, "/opt/notes-webapp/server")
 import envfile
-d = envfile.parse_env_file(sys.argv[1])
+d = envfile.parse_env_file(sys.argv[1], strict=True)
 print(d.get("NOTES_DB") or d.get("DB_PATH") or "")
 ' "$NOTES_ENV")
 fi

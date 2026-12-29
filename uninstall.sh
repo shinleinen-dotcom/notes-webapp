@@ -79,7 +79,7 @@ if [ -f "$NOTES_ENV" ]; then
 import sys
 sys.path.insert(0, sys.argv[1])
 import envfile
-d = envfile.parse_env_file(sys.argv[2])
+d = envfile.parse_env_file(sys.argv[2], strict=True)
 print(d.get("NOTES_DB") or d.get("DB_PATH") or "")
 ' "$ENVFILE_DIR" "$NOTES_ENV"); then
             if [ -n "$CONFIGURED_DB" ]; then
@@ -167,20 +167,34 @@ if [ "$IS_OUR_CADDY" -eq 1 ]; then
     fi
 fi
 
-# Stop and verify systemd unit is actually stopped before touching files or DB.
+is_service_stopped() {
+    local state
+    state=$(systemctl show -p ActiveState --value "$1" 2>/dev/null || true)
+    [ "$state" = "inactive" ] || [ "$state" = "failed" ]
+}
+
+# Stop and verify systemd units are actually stopped before touching files or DB.
 if command -v systemctl >/dev/null 2>&1; then
-    if systemctl is-active --quiet notes-webapp; then
+    if ! is_service_stopped notes-webapp; then
         systemctl stop notes-webapp
-        if systemctl is-active --quiet notes-webapp; then
-            echo "error: failed to stop notes-webapp service; aborting uninstall" >&2
+        if ! is_service_stopped notes-webapp; then
+            echo "error: failed to confirm notes-webapp stopped; aborting uninstall" >&2
             exit 1
         fi
     fi
     if systemctl is-enabled --quiet notes-webapp 2>/dev/null; then
         systemctl disable notes-webapp >/dev/null 2>&1 || true
     fi
-    systemctl disable --now notes-backup.timer >/dev/null 2>&1 || true
-    systemctl stop notes-backup.service >/dev/null 2>&1 || true
+    if systemctl list-unit-files notes-backup.timer >/dev/null 2>&1; then
+        systemctl disable --now notes-backup.timer >/dev/null 2>&1 || true
+    fi
+    if ! is_service_stopped notes-backup.service; then
+        systemctl stop notes-backup.service
+        if ! is_service_stopped notes-backup.service; then
+            echo "error: failed to confirm notes-backup.service stopped; aborting uninstall" >&2
+            exit 1
+        fi
+    fi
 fi
 rm -f /etc/systemd/system/notes-webapp.service /etc/systemd/system/notes-backup.service /etc/systemd/system/notes-backup.timer
 if command -v systemctl >/dev/null 2>&1; then

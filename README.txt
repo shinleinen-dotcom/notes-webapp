@@ -13,8 +13,9 @@ Notes & ToDo (Standalone) — v1.1.0
 - Поддерживаемые системы (install.sh): Ubuntu 24.04+ и Debian 13+ (systemd, python3 должен
   быть установлен до запуска). Используются только системные apt-пакеты python3-flask (с
   python3-werkzeug >= 2.3 для scrypt), gunicorn и python3-cryptography (опционально caddy и
-  fail2ban). Debian 12 со штатным apt не поддерживается (Werkzeug 2.2.2 без scrypt) и явно
-  отклоняется до внесения изменений.
+  fail2ban). Установщик обновляет индекс apt update, проверяет кандидата python3-werkzeug >=
+  2.3 и при несовместимости (например, Debian 12 с Werkzeug 2.2.2) останавливается до
+  установки пакетов и изменения файлов.
 - Управление пользователями: только администратором сервера через CLI sudo notes-admin.
   Самостоятельной регистрации нет; при первом входе требуется сменить временный пароль.
 
@@ -43,9 +44,10 @@ Notes & ToDo (Standalone) — v1.1.0
 Быстрая установка (Ubuntu 24.04+ / Debian 13+, systemd)
 -------------------------------------------------------
 
-Клонируйте репозиторий и запустите установку одной командой (без вопросов):
+Клонируйте репозиторий (рекомендуется зафиксированный релизный тег v1.1.0, либо ветку main)
+и запустите установку одной командой (без вопросов):
 
-    git clone https://github.com/shinleinen-dotcom/notes-webapp.git
+    git clone --branch v1.1.0 https://github.com/shinleinen-dotcom/notes-webapp.git
     cd notes-webapp
 
     # Вариант А: с доменом (авто-HTTPS Let's Encrypt, порт и ufw настроятся сами, создастся admin)
@@ -53,6 +55,10 @@ Notes & ToDo (Standalone) — v1.1.0
 
     # Вариант Б: вообще без параметров (сам определит IP или существующий Nginx/Caddy, создаст admin)
     sudo bash install.sh -y
+
+(Если используется готовый релизный архив .tar.gz, распакуйте его командой tar -xzf
+notes-webapp-standalone-1.1.0.tar.gz && cd notes-webapp-standalone-1.1.0 и выполните те же
+команды sudo bash install.sh ....)
 
 Или запустите интерактивно (sudo bash install.sh) — достаточно 3 раза нажать Enter (режим,
 домен/IP, логин первого пользователя) либо ввести свои значения. Внутренний порт (8081 или
@@ -167,27 +173,40 @@ delete-user).
 Обновление без потери данных
 ----------------------------
 
-Перейдите в каталог репозитория, получите свежие изменения через git pull и запустите
-обновление:
+Перейдите в каталог репозитория, получите свежие изменения и запустите обновление:
 
     cd notes-webapp
-    git pull
+    # Если отслеживаете ветку main:
+    git pull --ff-only
+    # Или переключитесь на нужный релизный тег:
+    # git fetch --tags && git checkout v1.1.0
+
     sudo bash install.sh --upgrade
 
-(Или просто sudo bash install.sh — существующая установка определяется автоматически.)
+(Если установка велась из .tar.gz-архива, распакуйте новый архив и запустите sudo bash
+install.sh --upgrade из распакованного каталога. Можно также запустить sudo bash install.sh
+— существующая установка определяется автоматически.)
 
 При обновлении автоматически:
 
-- проверяется совместимость зависимостей и валидность подготовленного Caddyfile до изменения
-  рабочих файлов;
-- сервис кратковременно останавливается и создаётся консистентная резервная копия БД в
+- проверяется совместимость зависимостей (apt update + кандидат python3-werkzeug >= 2.3) до
+  изменения рабочих файлов;
+- сервис кратковременно останавливается с подтверждением ActiveState и создаётся
+  консистентная резервная копия БД в
   /var/backups/notes-webapp/notes-pre-upgrade-<дата>-<pid>.db с проверкой PRAGMA
   integrity_check;
-- сохраняются /etc/notes-webapp/notes.env, БД (NOTES_DB / DB_PATH), пользователи и текущая
-  конфигурация Caddy/прокси; при старте новой версии схема SQLite мигрируется автоматически
-  без потери данных;
+- сохраняются /etc/notes-webapp/notes.env, /etc/notes-webapp/backup.env, БД (NOTES_DB /
+  DB_PATH), пользователи и текущий /etc/caddy/Caddyfile; при старте новой версии схема
+  SQLite мигрируется автоматически без потери данных;
 - при ошибке запуска сервиса, Caddy или fail2ban выполняется автоматический откат кода,
   конфигов, правил ufw и самой БД из пред-обновленческого снимка.
+
+  [!] Усиление Caddy при обновлении со старых версий: --upgrade намеренно не перезаписывает
+      существующий /etc/caddy/Caddyfile. Если ваша установка создавалась до введения admin
+      off и protocols h1 h2, install.sh --upgrade выведет предупреждение WARNING; чтобы
+      применить обновлённый управляемый Caddyfile, переустановите конфигурацию Caddy с тем
+      же доменом или IP:  sudo bash install.sh --domain notes.example.com (или sudo bash
+      install.sh --ip 203.0.113.10).
 
 Резервное копирование и восстановление
 --------------------------------------
@@ -208,11 +227,14 @@ delete-user).
 
 [Зашифрованный облачный автобэкап в Cloudflare R2 / S3 (notes-backup)]
 
-Установщик также ставит CLI /usr/local/sbin/notes-backup, юнит notes-backup.service, таймер
-notes-backup.timer (каждые 15 минут) и шаблон /etc/notes-webapp/backup.env (0600 root:root,
-недоступен веб-процессу notesapp). Снапшоты сжимаются (gzip) и шифруются на клиенте
-(HKDF-SHA256 + AES-256-GCM, уникальная соль и nonce на каждый снапшот), а облако видит
-только шифротекст.
+Установщик также ставит CLI /usr/local/sbin/notes-backup, юнит notes-backup.service,
+календарный таймер notes-backup.timer (OnCalendar=*:0/15, RandomizedDelaySec=2min,
+Persistent=true — догоняет пропущенные запуски после простоя) и шаблон
+/etc/notes-webapp/backup.env (0600 root:root, недоступен веб-процессу notesapp). Снапшоты
+сжимаются (gzip) и шифруются на клиенте (HKDF-SHA256 + AES-256-GCM, уникальная соль и nonce
+на каждый снапшот, лимит выгрузки 64 МиБ несжатой БД под MemoryMax=384M), а облако видит
+только шифротекст. Все операции бэкапа и восстановления сериализуются через общую блокировку
+/run/notes-webapp/ops.lock.
 
     sudo notes-backup init-key                 # сгенерирует 256-битный ключ (сохраните в менеджер паролей!)
     sudo nano /etc/notes-webapp/backup.env     # впишите BACKUP_S3_ENDPOINT, BACKUP_S3_BUCKET, ключи и BACKUP_ENABLED=1
@@ -224,8 +246,16 @@ notes-backup.timer (каждые 15 минут) и шаблон /etc/notes-webap
 
     sudo notes-backup status
     sudo notes-backup list
+    # Экспорт в отдельный файл (не перезаписывает существующий файл без --force и не трогает живую БД):
     sudo notes-backup restore --latest --to /tmp/check-notes.db && sudo rm -f /tmp/check-notes.db
+    # Восстановление живой БД (по умолчанию отзывает старые сессии; для их сохранения добавьте --keep-sessions):
     sudo notes-backup restore --latest --yes
+
+  [!] Ротация ключей и изоляция установок: для независимых серверов используйте отдельные
+      bucket или разные BACKUP_S3_PREFIX. При смене ключа командой sudo notes-backup
+      init-key --rotate сохраняйте предыдущий ключ в менеджере паролей (он нужен для
+      расшифровки более старых снапшотов); следующий запуск notes-backup run автоматически
+      загрузит свежий снимок под новым ключом.
 
 Офлайн-расшифровка скачанного .db.gz.nwbk без S3:
 

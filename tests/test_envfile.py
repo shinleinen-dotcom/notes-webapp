@@ -28,7 +28,7 @@ class EnvFileTests(unittest.TestCase):
             "A =  plain  \r\n"
             'B="quoted val"\r\n'
             "C='single \"quoted\"'\r\n"
-            'D="escaped \\"quote\\" and \\\\ slash"\r\n'
+            'D="escaped \\"quote\\", \\$dollar and \\\\ slash"\r\n'
             'E="keep \\n and \\t literally"\r\n'
             "CONT=part1\\\r\npart2\r\n"
             "DUP=first\r\nDUP=second\r\n"
@@ -36,10 +36,17 @@ class EnvFileTests(unittest.TestCase):
         self.assertEqual(parsed["A"], "plain")
         self.assertEqual(parsed["B"], "quoted val")
         self.assertEqual(parsed["C"], 'single "quoted"')
-        self.assertEqual(parsed["D"], 'escaped "quote" and \\ slash')
+        self.assertEqual(parsed["D"], 'escaped "quote", $dollar and \\ slash')
         self.assertEqual(parsed["E"], r"keep \n and \t literally")
         self.assertEqual(parsed["CONT"], "part1part2")
         self.assertEqual(parsed["DUP"], "second")
+
+        # Strict mode rejects trailing backslash continuation and unquoted backslashes/quotes.
+        with self.assertRaises(ValueError):
+            envfile.parse_env_text("CONT=a\\\nb\n", strict=True)
+        with self.assertRaises(ValueError):
+            envfile.parse_env_text("RAW=a\\b\n", strict=True)
+        self.assertEqual(envfile.parse_env_text('QUOTED="a\\$b"\n', strict=True)["QUOTED"], "a$b")
 
         # Unclosed quotes (multiline syntax) fail closed instead of misparsing subsequent lines.
         with self.assertRaises(ValueError):

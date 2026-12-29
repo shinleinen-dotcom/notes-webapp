@@ -4,9 +4,13 @@ Uses Ubuntu's system python3 + python3-cryptography (AES-256-GCM + HKDF-SHA256) 
 stdlib-only AWS SigV4 S3 client (no pip, no rclone, no external secrets exposed to `notesapp`).
 
 Security properties:
-- /etc/notes-webapp/backup.env is 0600 root:root (never readable by the web service `notesapp`).
-- Live SQLite snapshots run as `notesapp` in a clean-environment child process via sqlite3.backup(),
-  so root never creates root-owned -wal/-shm files and `notesapp` never sees R2 or encryption keys.
+- /etc/notes-webapp/backup.env must be 0600 root:root (never readable by the web service `notesapp`).
+- Live SQLite snapshots stream over stdout from a clean-environment `notesapp` child process
+  (sqlite3.backup(':memory:') + serialize()), so root never creates WAL/SHM files or performs
+  path operations inside DB_DIR, and `notesapp` never sees R2 or encryption keys.
+- Live DB restores stream over stdin into a `notesapp` child process (atomic temp file + replace +
+  WAL/SHM cleanup), matching restore.sh and install.sh.
+- All operations serialize on /run/notes-webapp/ops.lock alongside install.sh/restore.sh/backup.sh.
 - Every backup gets a fresh 32-byte random salt + 12-byte random nonce -> HKDF-SHA256 unique DEK
   -> AES-256-GCM with the binary header bound as AAD.
 - S3 object names use a truncated hash of the *ciphertext* (never the plaintext DB hash).
@@ -28,9 +32,11 @@ import shutil
 import signal
 import sqlite3
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -55,16 +61,22 @@ GCM_TAG_LEN = 16
 DEFAULT_BACKUP_ENV = "/etc/notes-webapp/backup.env"
 DEFAULT_NOTES_ENV = "/etc/notes-webapp/notes.env"
 DEFAULT_NOTES_DB = "/var/lib/notes-webapp/notes.db"
+DEFAULT_NOTES_PORT = 8081
 DEFAULT_STATE_FILE = "/var/lib/notes-backup/state.json"
-DEFAULT_LOCK_FILE = "/run/notes-backup/lock"
-DEFAULT_PRE_RESTORE_DIR = "/var/backups"
+DEFAULT_LOCK_FILE = "/run/notes-webapp/ops.lock"
+DEFAULT_PRE_RESTORE_DIR = "/var/backups/notes-webapp"
 DEFAULT_DB_USER = "notesapp"
 
-MAX_DECOMPRESSED_BYTES = 512 * 1024 * 1024  # 512 MiB gzip-bomb cap
+# Upload limits are strictly below restore limits and fit comfortably inside
+# notes-backup.service MemoryMax=384M even for an incompressible SQLite DB.
+MAX_UPLOAD_DB_BYTES = 64 * 1024 * 1024     # 64 MiB uncompressed DB cap for upload
+MAX_UPLOAD_ENC_BYTES = 72 * 1024 * 1024    # 72 MiB encrypted upload cap (<= MAX_DOWNLOAD_BYTES)
+MAX_DECOMPRESSED_BYTES = 512 * 1024 * 1024 # 512 MiB gzip-bomb cap on restore/decrypt
 MAX_DOWNLOAD_BYTES = 520 * 1024 * 1024
 MAX_XML_BYTES = 16 * 1024 * 1024
 S3_TIMEOUT_S = 30
 S3_MAX_ATTEMPTS = 3
+LOCK_WAIT_S = 30
 TRANSIENT_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
 
 HEX_KEY_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -106,12 +118,15 @@ def generate_master_key():
     return secrets.token_hex(32)
 
 
-def encrypt_bytes(plaintext, master_key_bytes):
-    """Gzip (mtime=0) + per-backup HKDF-SHA256 DEK + AES-256-GCM with header AAD."""
+def _key_fingerprint(master_key_bytes):
+    """Domain-separated truncated hash of the master key (for rotation detection in state.json)."""
+    return hashlib.sha256(b"notes-backup-key-id:" + bytes(master_key_bytes)).hexdigest()[:16]
+
+
+def _encrypt_gzip_bytes(gz_bytes, master_key_bytes, *, max_enc_bytes=None):
     if not isinstance(master_key_bytes, (bytes, bytearray)) or len(master_key_bytes) != 32:
         raise BackupError("master key must be 32 bytes")
     AESGCM, HKDF, hashes, _ = _load_crypto()
-    gz = gzip.compress(plaintext, compresslevel=6, mtime=0)
     salt = secrets.token_bytes(SALT_LEN)
     nonce = secrets.token_bytes(NONCE_LEN)
     header = MAGIC + bytes([FORMAT_VERSION]) + salt + nonce
@@ -121,8 +136,48 @@ def encrypt_bytes(plaintext, master_key_bytes):
         salt=salt,
         info=HKDF_INFO,
     ).derive(bytes(master_key_bytes))
-    ct = AESGCM(dek).encrypt(nonce, gz, header)
-    return header + ct
+    ct = AESGCM(dek).encrypt(nonce, gz_bytes, header)
+    blob = header + ct
+    if max_enc_bytes is not None and len(blob) > max_enc_bytes:
+        raise BackupError(
+            f"encrypted backup ({len(blob)} bytes) exceeds upload safety limit ({max_enc_bytes} bytes)"
+        )
+    return blob
+
+
+def encrypt_bytes(plaintext, master_key_bytes):
+    """Gzip (mtime=0) + per-backup HKDF-SHA256 DEK + AES-256-GCM with header AAD."""
+    if not isinstance(master_key_bytes, (bytes, bytearray)) or len(master_key_bytes) != 32:
+        raise BackupError("master key must be 32 bytes")
+    gz = gzip.compress(plaintext, compresslevel=6, mtime=0)
+    return _encrypt_gzip_bytes(gz, master_key_bytes)
+
+
+def encrypt_file(src_path, master_key_bytes, *, max_plain_bytes=MAX_UPLOAD_DB_BYTES, max_enc_bytes=MAX_UPLOAD_ENC_BYTES):
+    """Stream-compress a snapshot file into gzip and encrypt with AES-256-GCM while enforcing upload caps."""
+    if not isinstance(master_key_bytes, (bytes, bytearray)) or len(master_key_bytes) != 32:
+        raise BackupError("master key must be 32 bytes")
+    gz_buf = io.BytesIO()
+    total_plain = 0
+    with open(src_path, "rb") as sfh:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=gz_buf, compresslevel=6, mtime=0) as gzf:
+            while True:
+                chunk = sfh.read(65536)
+                if not chunk:
+                    break
+                total_plain += len(chunk)
+                if max_plain_bytes is not None and total_plain > max_plain_bytes:
+                    raise BackupError(
+                        f"database snapshot exceeds maximum upload size ({max_plain_bytes} bytes)"
+                    )
+                gzf.write(chunk)
+    gz_bytes = gz_buf.getvalue()
+    gz_buf.close()
+    if max_enc_bytes is not None and (HEADER_LEN + len(gz_bytes) + GCM_TAG_LEN) > max_enc_bytes:
+        raise BackupError(
+            f"compressed backup exceeds maximum upload size ({max_enc_bytes} bytes)"
+        )
+    return _encrypt_gzip_bytes(gz_bytes, master_key_bytes, max_enc_bytes=max_enc_bytes)
 
 
 def decrypt_bytes(blob, master_key_bytes, *, max_size=MAX_DECOMPRESSED_BYTES):
@@ -395,7 +450,6 @@ class S3Client:
                     err_snippet = ""
                 finally:
                     exc.close()
-                # Extract S3 XML <Code> if present without leaking raw credentials.
                 s3_code = ""
                 m = re.search(r"<Code>([A-Za-z0-9_.-]{1,64})</Code>", err_snippet)
                 if m:
@@ -499,37 +553,93 @@ def _parse_int(name, raw, default, *, minimum=0, maximum=100000):
     return val
 
 
+def _parse_port(raw_port, source_label):
+    if raw_port is None or str(raw_port).strip() == "":
+        return DEFAULT_NOTES_PORT
+    s = str(raw_port).strip()
+    if not s.isascii() or not s.isdigit() or not (1024 <= int(s) <= 65535):
+        raise BackupError(f"invalid NOTES_PORT in {source_label}: {s!r} (must be 1024-65535)")
+    return int(s)
+
+
+def _check_secret_env_file(path):
+    if os.path.islink(path):
+        raise BackupError(f"refusing symlinked backup config: {path}")
+    if not os.path.isfile(path):
+        raise BackupError(f"backup config not found: {path}")
+    if os.name == "posix" and os.geteuid() == 0:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            raise BackupError(f"backup config is not a regular file: {path}")
+        if st.st_uid != 0 or (st.st_mode & 0o077) != 0:
+            raise BackupError(
+                f"{path} must be owned by root with mode 0600 "
+                f"(fix with: sudo chown root:root {path} && sudo chmod 0600 {path})"
+            )
+
+
+def _read_notes_env(notes_env_path):
+    if not notes_env_path or not os.path.exists(notes_env_path):
+        return {}
+    if os.path.islink(notes_env_path):
+        raise BackupError(f"refusing symlinked notes env file: {notes_env_path}")
+    if not os.path.isfile(notes_env_path):
+        raise BackupError(f"notes env path is not a regular file: {notes_env_path}")
+    try:
+        return envfile.parse_env_file(notes_env_path, strict=True)
+    except (OSError, ValueError) as exc:
+        raise BackupError(f"failed to parse {notes_env_path}: {exc}") from exc
+
+
 def resolve_notes_db(notes_env_path=DEFAULT_NOTES_ENV, override=None):
     if override:
         return override
     env_override = os.environ.get("NOTES_DB") or os.environ.get("DB_PATH")
     if env_override:
         return env_override
-    if notes_env_path and os.path.isfile(notes_env_path):
-        try:
-            d = envfile.parse_env_file(notes_env_path, strict=True)
-        except (OSError, ValueError) as exc:
-            raise BackupError(f"failed to parse {notes_env_path}: {exc}") from exc
-        if d.get("NOTES_DB"):
-            return d["NOTES_DB"]
-        if d.get("DB_PATH"):
-            return d["DB_PATH"]
+    d = _read_notes_env(notes_env_path)
+    if d.get("NOTES_DB"):
+        return d["NOTES_DB"]
+    if d.get("DB_PATH"):
+        return d["DB_PATH"]
     return DEFAULT_NOTES_DB
 
 
-def load_config(backup_env_path=DEFAULT_BACKUP_ENV, notes_env_path=DEFAULT_NOTES_ENV, db_override=None, *, allow_http=False):
-    if not os.path.isfile(backup_env_path):
-        raise BackupError(f"backup config not found: {backup_env_path}")
+def load_config(
+    backup_env_path=DEFAULT_BACKUP_ENV,
+    notes_env_path=DEFAULT_NOTES_ENV,
+    db_override=None,
+    *,
+    allow_http=False,
+):
+    _check_secret_env_file(backup_env_path)
     try:
-        raw = envfile.parse_env_file(backup_env_path)
+        raw = envfile.parse_env_file(backup_env_path, strict=True)
     except (OSError, ValueError) as exc:
         raise BackupError(f"failed to read {backup_env_path}: {exc}") from exc
+
+    notes_env = _read_notes_env(notes_env_path)
+    notes_db = (
+        db_override
+        or raw.get("NOTES_DB")
+        or os.environ.get("NOTES_DB")
+        or os.environ.get("DB_PATH")
+        or notes_env.get("NOTES_DB")
+        or notes_env.get("DB_PATH")
+        or DEFAULT_NOTES_DB
+    )
+    notes_port = _parse_port(
+        raw.get("NOTES_PORT") or notes_env.get("NOTES_PORT"),
+        notes_env_path or backup_env_path,
+    )
 
     enabled = raw.get("BACKUP_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
     cfg = {
         "enabled": enabled,
         "backup_env": backup_env_path,
-        "notes_db": resolve_notes_db(notes_env_path, override=db_override or raw.get("NOTES_DB") or None),
+        "notes_env": notes_env_path,
+        "notes_db": notes_db,
+        "notes_port": notes_port,
         "state_file": raw.get("BACKUP_STATE_FILE", DEFAULT_STATE_FILE).strip() or DEFAULT_STATE_FILE,
         "lock_file": raw.get("BACKUP_LOCK_FILE", DEFAULT_LOCK_FILE).strip() or DEFAULT_LOCK_FILE,
         "pre_restore_dir": raw.get("BACKUP_PRE_RESTORE_DIR", DEFAULT_PRE_RESTORE_DIR).strip() or DEFAULT_PRE_RESTORE_DIR,
@@ -565,23 +675,34 @@ def build_client_and_key(cfg):
 
 
 @contextlib.contextmanager
-def exclusive_lock(lock_path):
-    """Acquire non-blocking exclusive advisory lock on POSIX (no-op fallback on non-POSIX tests)."""
-    parent = os.path.dirname(os.path.abspath(lock_path))
+def lock_ops(lock_path, *, shared=False, timeout=0):
+    """Acquire an advisory flock on POSIX (shared or exclusive) without following symlinks."""
+    abs_lock = os.path.abspath(lock_path)
+    parent = os.path.dirname(abs_lock)
     if parent:
+        parent_existed = os.path.isdir(parent)
         os.makedirs(parent, exist_ok=True)
-        if os.name == "posix":
+        if os.name == "posix" and (not parent_existed or parent == os.path.dirname(DEFAULT_LOCK_FILE)):
             with contextlib.suppress(OSError):
                 os.chmod(parent, 0o700)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    if os.path.islink(abs_lock):
+        raise BackupError(f"refusing symlinked lock file: {lock_path}")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(abs_lock, flags, 0o600)
     try:
         if os.name == "posix":
             import fcntl
 
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise BackupError("another notes-backup / restore process is already running") from exc
+            op = (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB
+            deadline = time.monotonic() + max(0.0, float(timeout))
+            while True:
+                try:
+                    fcntl.flock(fd, op)
+                    break
+                except BlockingIOError as exc:
+                    if time.monotonic() >= deadline:
+                        raise BackupError("another notes-webapp maintenance / backup process is already running") from exc
+                    time.sleep(0.2)
         yield
     finally:
         if os.name == "posix":
@@ -592,13 +713,21 @@ def exclusive_lock(lock_path):
         os.close(fd)
 
 
+@contextlib.contextmanager
+def exclusive_lock(lock_path, *, timeout=0):
+    """Acquire exclusive advisory lock on POSIX."""
+    with lock_ops(lock_path, shared=False, timeout=timeout):
+        yield
+
+
 # ------------------------------------------------------------------ SQLite Snapshot & Verify
 
 
-def _snapshot_db_inprocess(src_db, dst_db):
+def _snapshot_db_inprocess(src_db, dst_db, *, max_bytes=None):
     if not os.path.isfile(src_db):
         raise BackupError(f"source database not found: {src_db}")
-    fd = os.open(dst_db, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(dst_db, flags, 0o600)
     os.close(fd)
     src = sqlite3.connect(src_db, timeout=15)
     dst = None
@@ -609,6 +738,10 @@ def _snapshot_db_inprocess(src_db, dst_db):
         if dst is not None:
             dst.close()
         src.close()
+    if max_bytes is not None and os.path.getsize(dst_db) > max_bytes:
+        with contextlib.suppress(OSError):
+            os.unlink(dst_db)
+        raise BackupError(f"database snapshot exceeds maximum allowed size ({max_bytes} bytes)")
 
 
 def _user_exists(username):
@@ -623,75 +756,138 @@ def _user_exists(username):
         return False
 
 
-_CHILD_SNAPSHOT_PY = (
-    "import os, sqlite3, sys\n"
-    "src_db, dst_db = sys.argv[1], sys.argv[2]\n"
-    "fd = os.open(dst_db, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
-    "os.close(fd)\n"
-    "src = sqlite3.connect(src_db, timeout=15)\n"
-    "dst = None\n"
+_CHILD_SNAPSHOT_STREAM_PY = (
+    "import sqlite3, sys\n"
+    "src = sqlite3.connect(sys.argv[1], timeout=15)\n"
+    "dst = sqlite3.connect(':memory:')\n"
     "try:\n"
-    "    dst = sqlite3.connect(dst_db, timeout=15)\n"
     "    src.backup(dst, pages=256, sleep=0.05)\n"
+    "    data = dst.serialize()\n"
     "finally:\n"
-    "    if dst is not None:\n"
-    "        dst.close()\n"
+    "    dst.close()\n"
     "    src.close()\n"
+    "if not data:\n"
+    "    raise RuntimeError('empty SQLite backup stream')\n"
+    "sys.stdout.buffer.write(data)\n"
+    "sys.stdout.buffer.flush()\n"
 )
 
 
-def take_snapshot(src_db, dst_db, *, db_user=DEFAULT_DB_USER):
-    """Take a consistent online SQLite snapshot without ever letting root create root-owned WAL/SHM."""
+def _should_drop_to_db_user(src_db, db_user):
+    if not (os.name == "posix" and os.geteuid() == 0 and db_user and db_user != "root" and _user_exists(db_user)):
+        return False, None, None
+    import grp
+    import pwd
+
+    pw = pwd.getpwnam(db_user)
+    gr = grp.getgrgid(pw.pw_gid)
+    src_uid = os.lstat(src_db).st_uid
+    dir_uid = os.stat(os.path.dirname(os.path.abspath(src_db)) or ".").st_uid
+    if (src_uid == pw.pw_uid) or (dir_uid == pw.pw_uid):
+        return True, pw, gr
+    return False, None, None
+
+
+def take_snapshot(src_db, dst_db, *, db_user=DEFAULT_DB_USER, max_bytes=None):
+    """Take a consistent online SQLite snapshot streamed from `notesapp` over stdout.
+
+    Root never creates WAL/SHM files or opens any path inside `notesapp`-writable directories.
+    """
     if not os.path.isfile(src_db):
         raise BackupError(f"source database not found: {src_db}")
-    drop_to_user = False
-    pw = gr = None
-    if os.name == "posix" and os.geteuid() == 0 and db_user and db_user != "root" and _user_exists(db_user):
-        import grp
-        import pwd
-
-        pw = pwd.getpwnam(db_user)
-        gr = grp.getgrgid(pw.pw_gid)
-        # Drop to db_user whenever the DB (or its parent dir) is owned by db_user so root never creates WAL/SHM.
-        src_uid = os.stat(src_db).st_uid
-        dir_uid = os.stat(os.path.dirname(os.path.abspath(src_db)) or ".").st_uid
-        drop_to_user = (src_uid == pw.pw_uid) or (dir_uid == pw.pw_uid)
+    drop_to_user, pw, gr = _should_drop_to_db_user(src_db, db_user)
 
     if drop_to_user:
-        snap_dir = tempfile.mkdtemp(prefix="notes-snap-")
-        try:
-            # chmod MUST run before chown so root does not need CAP_FOWNER under systemd CapabilityBoundingSet.
-            os.chmod(snap_dir, 0o700)
-            os.chown(snap_dir, pw.pw_uid, gr.gr_gid)
-            child_out = os.path.join(snap_dir, "snapshot.db")
-            res = subprocess.run(
-                ["/usr/bin/python3", "-I", "-c", _CHILD_SNAPSHOT_PY, src_db, child_out],
-                user=pw.pw_uid,
-                group=gr.gr_gid,
-                extra_groups=[],
-                env={"PATH": "/usr/bin:/bin"},
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=120,
-            )
-            if res.returncode != 0:
-                err = res.stderr.decode("utf-8", errors="replace").strip()
-                raise BackupError(f"SQLite snapshot failed (exit {res.returncode}): {err}")
-            fd = os.open(dst_db, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        proc = subprocess.Popen(
+            ["/usr/bin/python3", "-I", "-c", _CHILD_SNAPSHOT_STREAM_PY, src_db],
+            user=pw.pw_uid,
+            group=gr.gr_gid,
+            extra_groups=[],
+            env={"PATH": "/usr/bin:/bin"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        stderr_chunks = []
+
+        def _drain_stderr():
+            total_err = 0
             try:
-                with open(child_out, "rb") as sfh, os.fdopen(fd, "wb") as dfh:
-                    shutil.copyfileobj(sfh, dfh, 65536)
-                    dfh.flush()
-                    os.fsync(dfh.fileno())
-            except BaseException:
+                assert proc.stderr is not None
+                while total_err < 16384:
+                    chunk = proc.stderr.read(4096)
+                    if not chunk:
+                        break
+                    stderr_chunks.append(chunk)
+                    total_err += len(chunk)
+            except OSError:
+                pass
+
+        err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        err_thread.start()
+
+        timed_out = [False]
+
+        def _on_timeout():
+            timed_out[0] = True
+            with contextlib.suppress(OSError):
+                proc.kill()
+
+        timer = threading.Timer(120.0, _on_timeout)
+        timer.start()
+        fd = -1
+        total = 0
+        try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(dst_db, flags, 0o600)
+            with os.fdopen(fd, "wb") as dfh:
+                fd = -1
+                assert proc.stdout is not None
+                while True:
+                    chunk = proc.stdout.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if max_bytes is not None and total > max_bytes:
+                        with contextlib.suppress(OSError):
+                            proc.kill()
+                        raise BackupError(
+                            f"database snapshot exceeds maximum allowed size ({max_bytes} bytes)"
+                        )
+                    dfh.write(chunk)
+                dfh.flush()
+                os.fsync(dfh.fileno())
+            rc = proc.wait(timeout=10)
+            err_thread.join(timeout=2)
+            if timed_out[0]:
+                raise BackupError("SQLite snapshot timed out after 120s")
+            if rc != 0:
+                err = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+                raise BackupError(f"SQLite snapshot failed (exit {rc}): {err}")
+            if total == 0:
+                raise BackupError("SQLite snapshot produced 0 bytes")
+        except BaseException:
+            if fd >= 0:
                 with contextlib.suppress(OSError):
                     os.close(fd)
-                raise
+            with contextlib.suppress(OSError):
+                if proc.poll() is None:
+                    proc.kill()
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=5)
+            with contextlib.suppress(OSError):
+                os.unlink(dst_db)
+            raise
         finally:
-            shutil.rmtree(snap_dir, ignore_errors=True)
+            timer.cancel()
+            with contextlib.suppress(OSError):
+                if proc.stdout:
+                    proc.stdout.close()
+            with contextlib.suppress(OSError):
+                if proc.stderr:
+                    proc.stderr.close()
     else:
-        _snapshot_db_inprocess(src_db, dst_db)
+        _snapshot_db_inprocess(src_db, dst_db, max_bytes=max_bytes)
 
 
 def verify_sqlite_snapshot(snap_path):
@@ -770,7 +966,6 @@ def select_keys_to_prune(keys, prefix, *, keep_recent=48, keep_daily=30, protect
             parsed.append((info[0], k))
     if not parsed:
         return []
-    # Newest first (UTC ISO basic timestamps sort lexicographically)
     parsed.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
 
     keep = set()
@@ -790,7 +985,6 @@ def select_keys_to_prune(keys, prefix, *, keep_recent=48, keep_daily=30, protect
                 else:
                     break
 
-    # Safety floor: never delete every matching snapshot
     if not keep:
         keep.add(parsed[0][1])
     return [k for _, k in parsed if k not in keep]
@@ -810,8 +1004,9 @@ def read_state(path):
 def write_state(path, state):
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
+        parent_existed = os.path.isdir(parent)
         os.makedirs(parent, exist_ok=True)
-        if os.name == "posix":
+        if os.name == "posix" and (not parent_existed or parent == os.path.dirname(DEFAULT_STATE_FILE)):
             with contextlib.suppress(OSError):
                 os.chmod(parent, 0o700)
     envfile.atomic_write_text(path, json.dumps(state, indent=2, sort_keys=True) + "\n", mode=0o600)
@@ -831,13 +1026,22 @@ def _file_sha256(path):
 # ------------------------------------------------------------------ Operations
 
 
-def run_backup(cfg, *, force=False, now=None, client=None):
-    """Snapshot, verify, encrypt, upload if changed (or forced), update state, prune retention."""
+def run_backup(
+    cfg,
+    *,
+    force=False,
+    now=None,
+    client=None,
+    max_plain_bytes=MAX_UPLOAD_DB_BYTES,
+    max_enc_bytes=MAX_UPLOAD_ENC_BYTES,
+):
+    """Snapshot, verify, check size limits, encrypt, upload if changed/rotated/forced, update state, prune."""
     if client is None:
         client, master_key = build_client_and_key(cfg)
     else:
         master_key = parse_master_key(cfg["encryption_key_hex"])
 
+    key_fp = _key_fingerprint(master_key)
     now = now or datetime.datetime.now(datetime.timezone.utc)
     now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     tmp_dir = tempfile.mkdtemp(prefix="notes-bkrun-")
@@ -845,8 +1049,12 @@ def run_backup(cfg, *, force=False, now=None, client=None):
         if os.name == "posix":
             os.chmod(tmp_dir, 0o700)
         snap_path = os.path.join(tmp_dir, "snapshot.db")
-        take_snapshot(cfg["notes_db"], snap_path, db_user=cfg["db_user"])
+        take_snapshot(cfg["notes_db"], snap_path, db_user=cfg["db_user"], max_bytes=max_plain_bytes)
         meta = verify_sqlite_snapshot(snap_path)
+        if max_plain_bytes is not None and meta["size"] > max_plain_bytes:
+            raise BackupError(
+                f"database snapshot ({meta['size']} bytes) exceeds maximum upload size ({max_plain_bytes} bytes)"
+            )
         snap_sha = _file_sha256(snap_path)
 
         state = read_state(cfg["state_file"])
@@ -854,6 +1062,7 @@ def run_backup(cfg, *, force=False, now=None, client=None):
             state.get("endpoint") == cfg["endpoint"].rstrip("/")
             and state.get("bucket") == cfg["bucket"]
             and state.get("prefix") == cfg["prefix"]
+            and state.get("key_fingerprint") == key_fp
         )
         heartbeat_due = False
         if cfg["heartbeat_hours"] > 0 and state.get("last_uploaded_at"):
@@ -870,17 +1079,20 @@ def run_backup(cfg, *, force=False, now=None, client=None):
             write_state(cfg["state_file"], state)
             return {"uploaded": False, "reason": "unchanged", "sha256": snap_sha, "meta": meta}
 
-        with open(snap_path, "rb") as fh:
-            raw_db = fh.read()
-        encrypted = encrypt_bytes(raw_db, master_key)
+        encrypted = encrypt_file(
+            snap_path,
+            master_key,
+            max_plain_bytes=max_plain_bytes,
+            max_enc_bytes=min(max_enc_bytes, MAX_DOWNLOAD_BYTES) if max_enc_bytes is not None else MAX_DOWNLOAD_BYTES,
+        )
         key = make_snapshot_key(cfg["prefix"], encrypted, now=now)
         client.put_object(key, encrypted)
 
-        # Persist state only AFTER successful upload
         new_state = {
             "endpoint": cfg["endpoint"].rstrip("/"),
             "bucket": cfg["bucket"],
             "prefix": cfg["prefix"],
+            "key_fingerprint": key_fp,
             "last_sha256": snap_sha,
             "last_key": key,
             "last_uploaded_at": now_iso,
@@ -894,7 +1106,6 @@ def run_backup(cfg, *, force=False, now=None, client=None):
         }
         write_state(cfg["state_file"], new_state)
 
-        # Retention pruning (best-effort after successful upload)
         pruned = []
         prune_error = None
         try:
@@ -945,35 +1156,6 @@ def list_backups(cfg, *, client=None):
     return snaps
 
 
-def _resolve_notes_port(notes_env_path=DEFAULT_NOTES_ENV):
-    if notes_env_path and os.path.isfile(notes_env_path):
-        try:
-            raw = envfile.parse_env_file(notes_env_path).get("NOTES_PORT", "")
-            if raw.isascii() and raw.isdigit() and 1024 <= int(raw) <= 65535:
-                return int(raw)
-        except (OSError, ValueError):
-            pass
-    return 8081
-
-
-def _probe_notes_health(timeout_s=30):
-    port = _resolve_notes_port()
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        try:
-            with opener.open(f"http://127.0.0.1:{port}/api/auth/me", timeout=2):
-                return True
-        except urllib.error.HTTPError as exc:
-            exc.close()
-            if exc.code == 401:
-                return True
-        except Exception:
-            pass
-        time.sleep(1)
-    return False
-
-
 def _systemctl(*args):
     return subprocess.run(
         ["/usr/bin/systemctl", *args],
@@ -984,47 +1166,284 @@ def _systemctl(*args):
     )
 
 
+def _service_active_state(unit="notes-webapp"):
+    res = _systemctl("show", "-p", "ActiveState", "--value", unit)
+    return res.returncode, res.stdout.decode("utf-8", errors="replace").strip()
+
+
+def _stop_service_confirmed(unit="notes-webapp", timeout_s=30):
+    """Stop systemd unit and confirm ActiveState is inactive or failed (never trust !is-active)."""
+    stop_res = _systemctl("stop", unit)
+    if stop_res.returncode != 0:
+        return False
+    deadline = time.monotonic() + timeout_s
+    while True:
+        rc, state = _service_active_state(unit)
+        if rc == 0 and state in ("inactive", "failed"):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+
+
+def _probe_notes_health(*, port=DEFAULT_NOTES_PORT, timeout_s=30, check_systemd=True):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    deadline = time.monotonic() + timeout_s
+    has_systemctl = check_systemd and os.name == "posix" and os.path.isfile("/usr/bin/systemctl")
+    while time.monotonic() < deadline:
+        if has_systemctl:
+            rc, state = _service_active_state("notes-webapp")
+            if rc != 0 or state != "active":
+                time.sleep(1)
+                continue
+        try:
+            with opener.open(f"http://127.0.0.1:{port}/api/auth/me", timeout=2) as resp:
+                # Unauthenticated /api/auth/me on notes-webapp returns 401 UNAUTHORIZED, never 200.
+                _ = resp.read(256)
+        except urllib.error.HTTPError as exc:
+            try:
+                body = _read_bounded(exc, 4096, "health body")
+            except BackupError:
+                body = b""
+            finally:
+                exc.close()
+            if exc.code == 401:
+                try:
+                    data = json.loads(body.decode("utf-8", errors="replace"))
+                    if isinstance(data, dict) and data.get("code") == "UNAUTHORIZED":
+                        return True
+                except ValueError:
+                    pass
+        except Exception:
+            pass
+        time.sleep(1)
+    return False
+
+
+_CHILD_INSTALL_DB_PY = (
+    "import os, sys, tempfile\n"
+    "dst_path = sys.argv[1]\n"
+    "dst_dir = os.path.dirname(os.path.abspath(dst_path))\n"
+    "tmp_path = None\n"
+    "try:\n"
+    "    fd, tmp_path = tempfile.mkstemp(prefix='.notes-restore-', suffix='.tmp', dir=dst_dir)\n"
+    "    try:\n"
+    "        os.fchmod(fd, 0o600)\n"
+    "        total = 0\n"
+    "        with os.fdopen(fd, 'wb') as df:\n"
+    "            fd = -1\n"
+    "            while True:\n"
+    "                chunk = sys.stdin.buffer.read(65536)\n"
+    "                if not chunk:\n"
+    "                    break\n"
+    "                df.write(chunk)\n"
+    "                total += len(chunk)\n"
+    "            df.flush()\n"
+    "            os.fsync(df.fileno())\n"
+    "        if total == 0:\n"
+    "            raise SystemExit('empty restore stream')\n"
+    "    finally:\n"
+    "        if fd >= 0:\n"
+    "            os.close(fd)\n"
+    "    for suf in ('-wal', '-shm', '-journal'):\n"
+    "        p = dst_path + suf\n"
+    "        if os.path.lexists(p):\n"
+    "            os.unlink(p)\n"
+    "    os.replace(tmp_path, dst_path)\n"
+    "    tmp_path = None\n"
+    "    for suf in ('-wal', '-shm', '-journal'):\n"
+    "        p = dst_path + suf\n"
+    "        if os.path.lexists(p):\n"
+    "            os.unlink(p)\n"
+    "finally:\n"
+    "    if tmp_path is not None:\n"
+    "        try:\n"
+    "            os.unlink(tmp_path)\n"
+    "        except OSError:\n"
+    "            pass\n"
+)
+
+
 def _install_db_file(src_path, dst_path, *, db_user=DEFAULT_DB_USER):
-    parent = os.path.dirname(os.path.abspath(dst_path))
-    parent_existed = os.path.isdir(parent)
-    os.makedirs(parent, exist_ok=True)
-    tmp_path = os.path.join(parent, f".notes-restore-{os.getpid()}-{secrets.token_hex(4)}.tmp")
-    uid = gid = None
-    if os.name == "posix" and os.geteuid() == 0 and db_user and _user_exists(db_user):
+    """Atomically replace live DB and clean stale WAL/SHM/journal.
+
+    When running as root for `notesapp`, streams bytes over stdin into a `notesapp` child process
+    so root never performs open/chown/chmod/unlink/replace inside DB_DIR.
+    """
+    abs_dst = os.path.abspath(dst_path)
+    parent = os.path.dirname(abs_dst)
+    if os.path.islink(parent):
+        raise BackupError(f"refusing symlinked database directory: {parent}")
+
+    if os.name == "posix" and os.geteuid() == 0 and db_user and db_user != "root" and _user_exists(db_user):
+        import grp
         import pwd
 
         pw = pwd.getpwnam(db_user)
-        uid, gid = pw.pw_uid, pw.pw_gid
-        if not parent_existed:
-            os.chown(parent, uid, gid)
+        gr = grp.getgrgid(pw.pw_gid)
+        if not os.path.isdir(parent):
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+            os.chown(parent, pw.pw_uid, gr.gr_gid)
             os.chmod(parent, 0o700)
+        with open(src_path, "rb") as sfh:
+            res = subprocess.run(
+                ["/usr/bin/python3", "-I", "-c", _CHILD_INSTALL_DB_PY, abs_dst],
+                user=pw.pw_uid,
+                group=gr.gr_gid,
+                extra_groups=[],
+                env={"PATH": "/usr/bin:/bin"},
+                stdin=sfh,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=120,
+            )
+        if res.returncode != 0:
+            err = res.stderr.decode("utf-8", errors="replace").strip()
+            raise BackupError(f"failed to install restored database as {db_user}: {err}")
+        return
+
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = None
+    fd = -1
     try:
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with open(src_path, "rb") as sfh, os.fdopen(fd, "wb") as dfh:
-                shutil.copyfileobj(sfh, dfh, 65536)
-                dfh.flush()
-                os.fsync(dfh.fileno())
-        except BaseException:
+        fd, tmp_path = tempfile.mkstemp(prefix=".notes-restore-", suffix=".tmp", dir=parent)
+        if os.name == "posix":
+            os.fchmod(fd, 0o600)
+        with open(src_path, "rb") as sfh, os.fdopen(fd, "wb") as dfh:
+            fd = -1
+            shutil.copyfileobj(sfh, dfh, 65536)
+            dfh.flush()
+            os.fsync(dfh.fileno())
+        for suffix in ("-wal", "-shm", "-journal"):
+            p = abs_dst + suffix
+            if os.path.lexists(p):
+                os.unlink(p)
+        os.replace(tmp_path, abs_dst)
+        tmp_path = None
+        for suffix in ("-wal", "-shm", "-journal"):
+            p = abs_dst + suffix
+            if os.path.lexists(p):
+                os.unlink(p)
+    finally:
+        if fd >= 0:
             with contextlib.suppress(OSError):
                 os.close(fd)
-            raise
-        if uid is not None:
-            os.chown(tmp_path, uid, gid)
-            os.chmod(tmp_path, 0o600)
-        # CRITICAL: remove stale WAL/SHM before swapping in a restored DB so SQLite never replays old WAL!
-        for suffix in ("-wal", "-shm"):
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(dst_path + suffix)
-        os.replace(tmp_path, dst_path)
-        tmp_path = None
-        for suffix in ("-wal", "-shm"):
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(dst_path + suffix)
-    finally:
         if tmp_path is not None:
             with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
+
+
+def _validate_export_path(to_path, live_db=None, *, force=False):
+    if not isinstance(to_path, str) or not to_path.strip():
+        raise BackupError("destination path must not be empty")
+    if to_path.startswith("-"):
+        raise BackupError("destination path must not start with '-'")
+    if to_path.endswith(("/", "\\")) or os.path.isdir(to_path):
+        raise BackupError(f"destination must be a file path, not a directory: {to_path}")
+    abs_to = os.path.abspath(to_path)
+    if os.path.islink(abs_to):
+        raise BackupError(f"refusing to write to symlink: {to_path}")
+    if live_db:
+        live_abs = os.path.abspath(live_db)
+        live_real = os.path.realpath(live_db)
+        to_parent_real = os.path.realpath(os.path.dirname(abs_to) or ".")
+        to_real = os.path.join(to_parent_real, os.path.basename(abs_to))
+        forbidden = set()
+        for base in (live_abs, live_real):
+            forbidden.update({base, base + "-wal", base + "-shm", base + "-journal"})
+        if abs_to in forbidden or to_real in forbidden:
+            raise BackupError(
+                f"refusing --to targeting live database or its WAL/SHM/journal sidecar ({to_path}); "
+                "omit --to and pass --yes for a live restore"
+            )
+    if not force and os.path.lexists(abs_to):
+        raise BackupError(f"destination already exists: {to_path} (pass --force to overwrite)")
+    return abs_to
+
+
+def _export_db_file(src_path, dst_path, *, force=False):
+    """Export verified DB file without touching WAL/SHM or overwriting existing files unless --force."""
+    abs_dst = os.path.abspath(dst_path)
+    parent = os.path.dirname(abs_dst) or "."
+    if os.path.islink(abs_dst):
+        raise BackupError(f"refusing to write to symlink: {dst_path}")
+    if not os.path.isdir(parent):
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    tmp_path = None
+    fd = -1
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=".notes-export-", suffix=".tmp", dir=parent)
+        if os.name == "posix":
+            os.fchmod(fd, 0o600)
+        with open(src_path, "rb") as sfh, os.fdopen(fd, "wb") as dfh:
+            fd = -1
+            shutil.copyfileobj(sfh, dfh, 65536)
+            dfh.flush()
+            os.fsync(dfh.fileno())
+        if force:
+            os.replace(tmp_path, abs_dst)
+            tmp_path = None
+        else:
+            try:
+                os.link(tmp_path, abs_dst)
+            except FileExistsError:
+                raise BackupError(f"destination already exists: {dst_path} (pass --force to overwrite)") from None
+            except OSError as exc:
+                raise BackupError(
+                    f"destination filesystem does not support atomic non-overwriting export ({exc}); "
+                    "use a local filesystem or pass --force explicitly"
+                ) from None
+            os.unlink(tmp_path)
+            tmp_path = None
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+
+
+def _revoke_sessions_in_staged_db(db_path):
+    """Clear sessions table in the staged DB and switch journal_mode to DELETE before installation."""
+    con = sqlite3.connect(db_path, timeout=15)
+    try:
+        con.execute("PRAGMA journal_mode = DELETE")
+        con.execute("DELETE FROM sessions")
+        con.commit()
+    except sqlite3.DatabaseError as exc:
+        raise BackupError(f"failed to revoke sessions in staged backup: {exc}") from exc
+    finally:
+        con.close()
+    for suf in ("-wal", "-shm", "-journal"):
+        p = db_path + suf
+        if os.path.lexists(p):
+            with contextlib.suppress(OSError):
+                os.unlink(p)
+
+
+def _copy_raw_regular_file(src_path, dst_path):
+    flags_in = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    in_fd = os.open(src_path, flags_in)
+    try:
+        st = os.fstat(in_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BackupError(f"refusing to copy non-regular file: {src_path}")
+        flags_out = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        out_fd = os.open(dst_path, flags_out, 0o600)
+        try:
+            with os.fdopen(in_fd, "rb") as sfh, os.fdopen(out_fd, "wb") as dfh:
+                in_fd = -1
+                out_fd = -1
+                shutil.copyfileobj(sfh, dfh, 65536)
+                dfh.flush()
+                os.fsync(dfh.fileno())
+        finally:
+            if out_fd >= 0:
+                os.close(out_fd)
+    finally:
+        if in_fd >= 0:
+            os.close(in_fd)
 
 
 def restore_backup(
@@ -1034,13 +1453,31 @@ def restore_backup(
     key=None,
     to_path=None,
     yes=False,
+    force=False,
+    keep_sessions=False,
     manage_service=True,
     client=None,
     health_probe=None,
 ):
-    """Download, decrypt, verify, and atomically restore a backup snapshot."""
+    """Download, decrypt, verify, and restore (or export with --to) a backup snapshot."""
     if bool(latest) == bool(key):
         raise BackupError("specify exactly one of --latest or --key <s3-key>")
+    if force and not to_path:
+        raise BackupError("--force is only valid with --to <file>")
+    if keep_sessions and to_path:
+        raise BackupError("--keep-sessions is only valid for live restore (without --to)")
+
+    live_db = cfg["notes_db"]
+    abs_to = None
+    if to_path:
+        abs_to = _validate_export_path(to_path, live_db=live_db, force=force)
+    else:
+        if os.path.isfile(live_db) and not yes:
+            raise BackupError(
+                f"refusing to overwrite existing live database {live_db} without --yes "
+                f"(or use --to <file> to export elsewhere)"
+            )
+
     if client is None:
         client, master_key = build_client_and_key(cfg)
     else:
@@ -1066,94 +1503,106 @@ def restore_backup(
         fd = os.open(verified_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             with os.fdopen(fd, "wb") as fh:
+                fd = -1
                 fh.write(raw_db)
                 fh.flush()
                 os.fsync(fh.fileno())
-        except BaseException:
-            with contextlib.suppress(OSError):
+        finally:
+            if fd >= 0:
                 os.close(fd)
-            raise
         meta = verify_sqlite_snapshot(verified_path)
 
-        if to_path:
-            _install_db_file(verified_path, to_path, db_user=None)
-            return {"key": target_key, "target": to_path, "meta": meta, "pre_restore_backup": None}
+        if abs_to:
+            _export_db_file(verified_path, abs_to, force=force)
+            return {
+                "key": target_key,
+                "target": to_path,
+                "meta": meta,
+                "pre_restore_backup": None,
+                "sessions_revoked": False,
+            }
 
-        live_db = cfg["notes_db"]
-        if os.path.isfile(live_db) and not yes:
-            raise BackupError(
-                f"refusing to overwrite existing live database {live_db} without --yes "
-                f"(or use --to <file> to restore elsewhere)"
-            )
+        if not keep_sessions:
+            _revoke_sessions_in_staged_db(verified_path)
+            meta = verify_sqlite_snapshot(verified_path)
 
+        use_systemd = manage_service and os.name == "posix" and os.path.isfile("/usr/bin/systemctl")
         was_active = False
-        if manage_service and os.name == "posix" and os.path.isfile("/usr/bin/systemctl"):
-            was_active = _systemctl("is-active", "--quiet", "notes-webapp").returncode == 0
-            if was_active:
-                res = _systemctl("stop", "notes-webapp")
-                if res.returncode != 0:
-                    raise BackupError("failed to stop notes-webapp before restore")
+        if use_systemd:
+            rc, state = _service_active_state("notes-webapp")
+            was_active = rc == 0 and state in ("active", "reloading", "activating")
+            if state not in ("inactive", "failed"):
+                if not _stop_service_confirmed("notes-webapp"):
+                    raise BackupError("failed to confirm notes-webapp stopped before restore")
 
         pre_backup = None
+        db_replaced = False
         try:
             if os.path.isfile(live_db):
                 pre_dir = cfg["pre_restore_dir"]
-                os.makedirs(pre_dir, exist_ok=True)
-                if os.name == "posix":
+                pre_dir_existed = os.path.isdir(pre_dir)
+                if not pre_dir_existed:
+                    os.makedirs(pre_dir, mode=0o700, exist_ok=True)
+                if os.name == "posix" and (not pre_dir_existed or os.path.abspath(pre_dir) == DEFAULT_PRE_RESTORE_DIR):
                     with contextlib.suppress(OSError):
                         os.chmod(pre_dir, 0o700)
                 stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-                pre_backup = os.path.join(pre_dir, f"notes-webapp-pre-restore-{stamp}.db")
+                pre_backup = os.path.join(pre_dir, f"notes-webapp-pre-restore-{stamp}-{os.getpid()}.db")
                 try:
-                    take_snapshot(live_db, pre_backup, db_user=cfg["db_user"])
+                    take_snapshot(live_db, pre_backup, db_user=cfg["db_user"], max_bytes=MAX_DECOMPRESSED_BYTES)
                 except (BackupError, sqlite3.DatabaseError) as exc:
-                    # Live DB may be corrupted (the very reason for disaster recovery); save raw bytes instead.
                     print(
                         f"WARNING: pre-restore SQLite snapshot failed ({exc}); saving raw copy to {pre_backup}",
                         file=sys.stderr,
                     )
-                    fd = os.open(pre_backup, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                    try:
-                        with open(live_db, "rb") as sfh, os.fdopen(fd, "wb") as dfh:
-                            shutil.copyfileobj(sfh, dfh, 65536)
-                            dfh.flush()
-                            os.fsync(dfh.fileno())
-                    except BaseException:
-                        with contextlib.suppress(OSError):
-                            os.close(fd)
-                        raise
+                    _copy_raw_regular_file(live_db, pre_backup)
 
+            db_replaced = True
             _install_db_file(verified_path, live_db, db_user=cfg["db_user"])
 
             if was_active:
                 res = _systemctl("start", "notes-webapp")
-                probe_fn = health_probe or _probe_notes_health
+                probe_fn = health_probe or (
+                    lambda: _probe_notes_health(port=cfg["notes_port"], check_systemd=use_systemd)
+                )
                 if res.returncode != 0 or not probe_fn():
                     raise BackupError("notes-webapp failed readiness check after restore")
             elif health_probe is not None and not health_probe():
                 raise BackupError("post-restore health probe failed")
         except BaseException:
-            # Roll back live DB from pre_backup if we already replaced it
-            if pre_backup and os.path.isfile(pre_backup):
+            if db_replaced and pre_backup and os.path.isfile(pre_backup):
                 try:
-                    if was_active:
-                        _systemctl("stop", "notes-webapp")
-                    _install_db_file(pre_backup, live_db, db_user=cfg["db_user"])
-                    if was_active:
-                        _systemctl("start", "notes-webapp")
+                    stopped_ok = True
+                    if use_systemd:
+                        stopped_ok = _stop_service_confirmed("notes-webapp")
+                    if not stopped_ok:
+                        print(
+                            "WARNING: notes-webapp could not be confirmed stopped during rollback; "
+                            f"skipping automatic DB overwrite (pre-restore DB preserved at {pre_backup})",
+                            file=sys.stderr,
+                        )
+                    else:
+                        _install_db_file(pre_backup, live_db, db_user=cfg["db_user"])
+                        if was_active and use_systemd:
+                            _systemctl("start", "notes-webapp")
                 except Exception as rb_exc:
                     print(
                         f"WARNING: rollback after failed restore hit an error ({rb_exc}); "
                         f"pre-restore DB preserved at {pre_backup}",
                         file=sys.stderr,
                     )
-            elif was_active:
+            elif was_active and use_systemd:
                 with contextlib.suppress(Exception):
                     _systemctl("start", "notes-webapp")
             raise
 
-        # Update state so next timer run knows restored DB matches this sha256 only after verifying
-        return {"key": target_key, "target": live_db, "meta": meta, "pre_restore_backup": pre_backup}
+        return {
+            "key": target_key,
+            "target": live_db,
+            "meta": meta,
+            "pre_restore_backup": pre_backup,
+            "sessions_revoked": not keep_sessions,
+        }
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -1165,24 +1614,22 @@ def test_backup_setup(cfg, *, client=None):
     else:
         master_key = parse_master_key(cfg["encryption_key_hex"])
 
-    # 1. Snapshot + verify + encrypt/decrypt round-trip
     tmp_dir = tempfile.mkdtemp(prefix="notes-bktest-")
     try:
         if os.name == "posix":
             os.chmod(tmp_dir, 0o700)
         snap_path = os.path.join(tmp_dir, "snap.db")
-        take_snapshot(cfg["notes_db"], snap_path, db_user=cfg["db_user"])
+        take_snapshot(cfg["notes_db"], snap_path, db_user=cfg["db_user"], max_bytes=MAX_UPLOAD_DB_BYTES)
         meta = verify_sqlite_snapshot(snap_path)
+        enc = encrypt_file(snap_path, master_key)
+        dec = decrypt_bytes(enc, master_key)
         with open(snap_path, "rb") as fh:
             raw = fh.read()
-        enc = encrypt_bytes(raw, master_key)
-        dec = decrypt_bytes(enc, master_key)
         if dec != raw:
             raise BackupError("encrypt/decrypt round-trip mismatch")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    # 2. Live S3 LIST + PUT + GET + DELETE probe under <prefix>/_probe-<rand>
     probe_key = f"{cfg['prefix']}/_probe-{secrets.token_hex(8)}" if cfg["prefix"] else f"_probe-{secrets.token_hex(8)}"
     probe_payload = encrypt_bytes(b"notes-webapp-r2-probe:" + secrets.token_bytes(16), master_key)
     existing = client.list_objects(snapshot_prefix(cfg["prefix"]))
@@ -1203,11 +1650,16 @@ def test_backup_setup(cfg, *, client=None):
 
 def init_key_in_env(backup_env_path, *, rotate=False):
     """Generate a 256-bit BACKUP_ENCRYPTION_KEY and store it in backup.env (0600 root:root)."""
+    if os.path.islink(backup_env_path):
+        raise BackupError(f"refusing symlinked backup config: {backup_env_path}")
     existing_raw = ""
     if os.path.isfile(backup_env_path):
         with open(backup_env_path, "r", encoding="utf-8", newline="") as fh:
             existing_raw = fh.read()
-        eff = envfile.parse_env_text(existing_raw)
+        try:
+            eff = envfile.parse_env_text(existing_raw, strict=True)
+        except ValueError as exc:
+            raise BackupError(f"failed to parse {backup_env_path}: {exc}") from exc
         cur = eff.get("BACKUP_ENCRYPTION_KEY", "").strip()
         if cur and not rotate:
             raise BackupError(
@@ -1220,6 +1672,18 @@ def init_key_in_env(backup_env_path, *, rotate=False):
     group = "root" if (os.name == "posix" and os.geteuid() == 0) else None
     envfile.atomic_write_text(backup_env_path, new_text, mode=0o600, owner=owner, group=group)
     return new_key
+
+
+def _resolve_lock_file_for_init(backup_env_path):
+    if os.path.isfile(backup_env_path) and not os.path.islink(backup_env_path):
+        try:
+            raw = envfile.parse_env_file(backup_env_path, strict=True)
+            lf = raw.get("BACKUP_LOCK_FILE", "").strip()
+            if lf:
+                return lf
+        except (OSError, ValueError):
+            pass
+    return DEFAULT_LOCK_FILE
 
 
 def _install_signal_handlers():
@@ -1246,7 +1710,7 @@ def main(argv=None):
 
     sub.add_parser("test", help="Test config, DB snapshot encryption, and S3/R2 read/write/delete")
 
-    p_run = sub.add_parser("run", help="Run encrypted backup (skips upload if DB unchanged)")
+    p_run = sub.add_parser("run", help="Run encrypted backup (skips upload if DB and key unchanged)")
     p_run.add_argument("--force", action="store_true", help="Upload even if DB hash is unchanged")
     p_run.add_argument("--if-enabled", action="store_true", help="Exit 0 quietly when BACKUP_ENABLED != 1")
 
@@ -1255,34 +1719,36 @@ def main(argv=None):
     p_res = sub.add_parser("restore", help="Download, decrypt, verify, and restore a snapshot")
     p_res.add_argument("--latest", action="store_true", help="Restore the newest snapshot")
     p_res.add_argument("--key", default=None, help="Exact S3 key of the snapshot to restore")
-    p_res.add_argument("--to", default=None, help="Restore to a custom file path (does not touch live DB/service)")
+    p_res.add_argument("--to", default=None, help="Export decrypted DB to a custom file path (does not touch live DB)")
+    p_res.add_argument("--force", action="store_true", help="Allow --to to overwrite an existing destination file")
+    p_res.add_argument("--keep-sessions", action="store_true", help="Keep old login sessions on live restore (not recommended)")
     p_res.add_argument("--yes", action="store_true", help="Confirm overwriting an existing live database")
 
     sub.add_parser("status", help="Show backup configuration and last run summary (no secrets)")
 
     p_dec = sub.add_parser("decrypt", help="Offline decrypt a downloaded .db.gz.nwbk file")
+    p_dec.add_argument("--force", action="store_true", help="Allow overwriting an existing output file")
     p_dec.add_argument("input_file", help="Path to encrypted .db.gz.nwbk file")
     p_dec.add_argument("output_file", help="Destination path for decrypted SQLite DB")
 
-    # Internal child helper invoked as `notesapp` with a clean environment (never user-facing)
-    p_snap = sub.add_parser("_snapshot")
-    p_snap.add_argument("src_db")
-    p_snap.add_argument("dst_db")
-
     args = ap.parse_args(argv)
     try:
-        if args.cmd == "_snapshot":
-            _snapshot_db_inprocess(args.src_db, args.dst_db)
-            return 0
-
         if args.cmd == "init-key":
-            new_key = init_key_in_env(args.config, rotate=args.rotate)
+            lock_path = _resolve_lock_file_for_init(args.config)
+            with exclusive_lock(lock_path, timeout=LOCK_WAIT_S):
+                new_key = init_key_in_env(args.config, rotate=args.rotate)
             print(f"Generated BACKUP_ENCRYPTION_KEY and saved to {args.config} (mode 0600).")
             print("SAVE THIS KEY IN YOUR PASSWORD MANAGER (required to restore backups on any VPS):")
             print(new_key)
+            if args.rotate:
+                print(
+                    "Note: keep your previous key if you ever need older snapshots. "
+                    "The next 'notes-backup run' will upload a fresh snapshot encrypted with the new key."
+                )
             return 0
 
         if args.cmd == "decrypt":
+            abs_out = _validate_export_path(args.output_file, force=args.force)
             key_hex = os.environ.get("BACKUP_ENCRYPTION_KEY", "").strip()
             if not key_hex:
                 key_hex = getpass.getpass("BACKUP_ENCRYPTION_KEY (64 hex chars): ").strip()
@@ -1297,29 +1763,25 @@ def main(argv=None):
             except OSError as exc:
                 raise BackupError(f"failed to read {args.input_file}: {exc}") from exc
             raw_db = decrypt_bytes(blob, master_key)
-            out_parent = os.path.dirname(os.path.abspath(args.output_file)) or "."
-            os.makedirs(out_parent, exist_ok=True)
-            tmp_out = None
+            tmp_dir = tempfile.mkdtemp(prefix="notes-bkdec-")
             try:
-                fd, tmp_out = tempfile.mkstemp(prefix=".notes-dec-", suffix=".tmp", dir=out_parent)
+                if os.name == "posix":
+                    os.chmod(tmp_dir, 0o700)
+                staged = os.path.join(tmp_dir, "decrypted.db")
+                fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 try:
                     with os.fdopen(fd, "wb") as fh:
+                        fd = -1
                         fh.write(raw_db)
                         fh.flush()
                         os.fsync(fh.fileno())
-                except BaseException:
-                    with contextlib.suppress(OSError):
+                finally:
+                    if fd >= 0:
                         os.close(fd)
-                    raise
-                if os.name == "posix":
-                    os.chmod(tmp_out, 0o600)
-                meta = verify_sqlite_snapshot(tmp_out)
-                os.replace(tmp_out, args.output_file)
-                tmp_out = None
+                meta = verify_sqlite_snapshot(staged)
+                _export_db_file(staged, abs_out, force=args.force)
             finally:
-                if tmp_out is not None:
-                    with contextlib.suppress(OSError):
-                        os.unlink(tmp_out)
+                shutil.rmtree(tmp_dir, ignore_errors=True)
             print(
                 f"Decrypted and verified {args.output_file}: "
                 f"schema=v{meta['schema_version']} users={meta['users']} notes={meta['notes']} items={meta['items']}"
@@ -1334,6 +1796,7 @@ def main(argv=None):
             creds_set = bool(cfg["access_key_id"] and cfg["secret_access_key"])
             print(f"enabled:        {'yes' if cfg['enabled'] else 'no'}")
             print(f"notes_db:       {cfg['notes_db']}")
+            print(f"notes_port:     {cfg['notes_port']}")
             print(f"endpoint:       {cfg['endpoint'] or '(not set)'}")
             print(f"bucket/prefix:  {cfg['bucket'] or '(not set)'} / {cfg['prefix'] or '(root)'}")
             print(f"s3_creds:       {'configured' if creds_set else 'missing'}")
@@ -1352,7 +1815,8 @@ def main(argv=None):
             print("notes-backup: BACKUP_ENABLED is not 1; skipping")
             return 0
 
-        with exclusive_lock(cfg["lock_file"]):
+        use_shared = args.cmd in ("test", "list")
+        with lock_ops(cfg["lock_file"], shared=use_shared, timeout=LOCK_WAIT_S):
             if args.cmd == "test":
                 res = test_backup_setup(cfg)
                 m = res["db_meta"]
@@ -1397,11 +1861,20 @@ def main(argv=None):
                     key=args.key,
                     to_path=args.to,
                     yes=args.yes,
+                    force=args.force,
+                    keep_sessions=args.keep_sessions,
                 )
                 m = res["meta"]
+                sess_note = ""
+                if not args.to:
+                    sess_note = (
+                        "; old sessions kept"
+                        if not res["sessions_revoked"]
+                        else "; previous sessions revoked"
+                    )
                 print(
                     f"notes-backup: restored {res['key']} -> {res['target']} "
-                    f"(schema=v{m['schema_version']} users={m['users']} notes={m['notes']} items={m['items']})"
+                    f"(schema=v{m['schema_version']} users={m['users']} notes={m['notes']} items={m['items']}{sess_note})"
                 )
                 if res["pre_restore_backup"]:
                     print(f"pre-restore safety copy saved at: {res['pre_restore_backup']}")

@@ -14,13 +14,13 @@ KEY_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def _unescape_double_quoted(s):
-    """Unescape \\ and \" inside double quotes; keep other \\x (like \\n, \\t) literal like systemd."""
+    """Unescape \\, \", \$ and \` inside double quotes; keep other \\x (like \\n, \\t) literal like systemd."""
     out = []
     i = 0
     n = len(s)
     while i < n:
         ch = s[i]
-        if ch == "\\" and i + 1 < n and s[i + 1] in ("\\", '"'):
+        if ch == "\\" and i + 1 < n and s[i + 1] in ("\\", '"', "$", "`"):
             out.append(s[i + 1])
             i += 2
         else:
@@ -300,6 +300,7 @@ def main(argv=None):
     p_get.add_argument("--env-file", required=True)
     p_get.add_argument("--key", required=True)
     p_get.add_argument("--default", default="")
+    p_get.add_argument("--strict", action="store_true")
 
     p_set = sub.add_parser("set")
     p_set.add_argument("--env-file", required=True)
@@ -318,7 +319,7 @@ def main(argv=None):
         if not os.path.isfile(args.env_file):
             print(args.default)
             return 0
-        eff = parse_env_file(args.env_file)
+        eff = parse_env_file(args.env_file, strict=args.strict)
         print(eff.get(args.key, args.default))
         return 0
 

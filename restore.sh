@@ -83,7 +83,7 @@ if [ -f "$NOTES_ENV" ]; then
 import sys
 sys.path.insert(0, sys.argv[1])
 import envfile
-d = envfile.parse_env_file(sys.argv[2])
+d = envfile.parse_env_file(sys.argv[2], strict=True)
 print(d.get("NOTES_DB") or d.get("DB_PATH") or "")
 print(d.get("NOTES_PORT") or "8081")
 ' "$ENVFILE_DIR" "$NOTES_ENV")
@@ -148,19 +148,25 @@ finally:
 ' "$dst_file" < "$src_file"
 }
 
+is_service_stopped() {
+    local state
+    state=$(systemctl show -p ActiveState --value "$1" 2>/dev/null || true)
+    [ "$state" = "inactive" ] || [ "$state" = "failed" ]
+}
+
 on_exit() {
     local rc=$?
     trap - EXIT INT TERM
     if [ "$ROLLBACK_ACTIVE" -eq 1 ]; then
         echo "restore failed (exit $rc) - rolling back to previous state..." >&2
-        if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet notes-webapp; then
+        if command -v systemctl >/dev/null 2>&1 && ! is_service_stopped notes-webapp; then
             systemctl stop notes-webapp >/dev/null 2>&1 || true
         fi
         if [ "$DB_REPLACED" -eq 1 ] && [ -n "$SAFETY_BACKUP" ] && [ -f "$SAFETY_BACKUP" ]; then
-            if ! command -v systemctl >/dev/null 2>&1 || ! systemctl is-active --quiet notes-webapp; then
+            if ! command -v systemctl >/dev/null 2>&1 || is_service_stopped notes-webapp; then
                 stream_install_db_as_notesapp "$SAFETY_BACKUP" "$DB_PATH" || echo "warning: failed to restore safety backup $SAFETY_BACKUP" >&2
             else
-                echo "warning: notes-webapp could not be stopped during rollback; safety backup kept at $SAFETY_BACKUP" >&2
+                echo "warning: notes-webapp could not be confirmed stopped during rollback; safety backup kept at $SAFETY_BACKUP" >&2
             fi
         fi
         if [ "$WAS_ACTIVE" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
@@ -217,11 +223,11 @@ if [ "$ASSUME_YES" -ne 1 ]; then
 fi
 
 ROLLBACK_ACTIVE=1
-if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet notes-webapp; then
+if command -v systemctl >/dev/null 2>&1 && ! is_service_stopped notes-webapp; then
     WAS_ACTIVE=1
     systemctl stop notes-webapp
-    if systemctl is-active --quiet notes-webapp; then
-        echo "error: failed to stop notes-webapp service" >&2
+    if ! is_service_stopped notes-webapp; then
+        echo "error: failed to confirm notes-webapp stopped" >&2
         exit 1
     fi
 fi
@@ -300,17 +306,31 @@ if [ "$WAS_ACTIVE" -eq 1 ] || { command -v systemctl >/dev/null 2>&1 && systemct
     systemctl start notes-webapp
     ok=0
     for i in $(seq 1 30); do
-        code=$(/usr/bin/python3 -I -c '
-import sys, urllib.error, urllib.request
+        svc_state=$(systemctl show -p ActiveState --value notes-webapp 2>/dev/null || true)
+        if [ "$svc_state" = "active" ]; then
+            probe_ok=$(/usr/bin/python3 -I -c '
+import json, sys, urllib.error, urllib.request
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 try:
-    opener.open(f"http://127.0.0.1:{sys.argv[1]}/api/auth/me", timeout=2); print(200)
+    opener.open(f"http://127.0.0.1:{sys.argv[1]}/api/auth/me", timeout=2); print(0)
 except urllib.error.HTTPError as e:
-    print(e.code)
+    try:
+        body = e.read(4096).decode("utf-8", "replace")
+    finally:
+        e.close()
+    if e.code == 401:
+        try:
+            data = json.loads(body)
+            print(1 if isinstance(data, dict) and data.get("code") == "UNAUTHORIZED" else 0)
+        except ValueError:
+            print(0)
+    else:
+        print(0)
 except Exception:
     print(0)
 ' "$ENV_PORT" 2>/dev/null || echo 0)
-        if [ "$code" = 401 ]; then ok=1; break; fi
+            if [ "$probe_ok" = 1 ]; then ok=1; break; fi
+        fi
         sleep 1
     done
     [ "$ok" = 1 ] || { echo "error: notes-webapp did not become ready after restore; rolling back..." >&2; exit 1; }
