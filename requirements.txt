@@ -1,4 +1,6 @@
 # Optional for local development / non-Ubuntu environments.
-# On Ubuntu 24.04+ / Debian 13+, install.sh uses system apt packages (python3-flask, gunicorn) without pip/venv.
+# On Ubuntu 24.04+ / Debian 13+, install.sh uses system apt packages
+# (python3-flask, gunicorn, python3-cryptography) without pip/venv.
 Flask>=2.3
+cryptography>=41.0
 gunicorn>=20.1; sys_platform != "win32"

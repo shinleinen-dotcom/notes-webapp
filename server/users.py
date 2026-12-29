@@ -1,4 +1,5 @@
 """User account primitives shared by the web app, the loopback internal API and the CLI."""
+import contextlib
 import re
 import secrets
 import sqlite3
@@ -11,18 +12,30 @@ from db import transaction
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,31}$")
 USERNAME_ERR = "Имя пользователя: 3–32 символа (начинается с латинской буквы или цифры; далее латиница, цифры, «_», «.», «-»)"
-# Cap concurrent scrypt derivations so parallel login floods cannot saturate CPU/threads.
-SCRYPT_SEM = threading.BoundedSemaphore(4)
+# Cap concurrent scrypt derivations to 2 (~64 MiB peak RAM) so Gunicorn threads stay responsive and under MemoryMax.
+SCRYPT_SEM = threading.BoundedSemaphore(2)
+SCRYPT_TIMEOUT = 1.5
 # Precomputed so that unknown usernames cost the same scrypt work as real ones.
 DUMMY_HASH = generate_password_hash(secrets.token_hex(16), method="scrypt")
 
 
 class UserError(Exception):
-    def __init__(self, status, message, code):
+    def __init__(self, status, message, code, retry_after=None):
         super().__init__(message)
         self.status = status
         self.message = message
         self.code = code
+        self.retry_after = retry_after
+
+
+@contextlib.contextmanager
+def _scrypt_slot():
+    if not SCRYPT_SEM.acquire(timeout=SCRYPT_TIMEOUT):
+        raise UserError(503, "Сервер временно занят — повторите через пару секунд", "AUTH_BUSY", retry_after=2)
+    try:
+        yield
+    finally:
+        SCRYPT_SEM.release()
 
 
 def now_iso():
@@ -53,7 +66,7 @@ def valid_password(password):
 
 
 def hash_password(password):
-    with SCRYPT_SEM:
+    with _scrypt_slot():
         return generate_password_hash(password, method="scrypt")
 
 
@@ -66,7 +79,7 @@ def verify_password(stored_hash, password):
     except UnicodeEncodeError:
         password = ""
     try:
-        with SCRYPT_SEM:
+        with _scrypt_slot():
             ok = check_password_hash(stored_hash or DUMMY_HASH, password)
     except (ValueError, TypeError):
         ok = False

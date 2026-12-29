@@ -1,4 +1,4 @@
-Notes & ToDo (Standalone) — v1.0.0
+Notes & ToDo (Standalone) — v1.1.0
 ==================================
 
 Автономное веб-приложение для текстовых заметок и двухколоночных списков ToDo («Сделать» ⇄
@@ -12,9 +12,9 @@ Notes & ToDo (Standalone) — v1.0.0
 - Фронтенд: чистое SPA (public/) на ES-модулях без этапа сборки.
 - Поддерживаемые системы (install.sh): Ubuntu 24.04+ и Debian 13+ (systemd, python3 должен
   быть установлен до запуска). Используются только системные apt-пакеты python3-flask (с
-  python3-werkzeug >= 2.3 для scrypt) и gunicorn (опционально caddy и fail2ban). Debian 12
-  со штатным apt не поддерживается (Werkzeug 2.2.2 без scrypt) и явно отклоняется до
-  внесения изменений.
+  python3-werkzeug >= 2.3 для scrypt), gunicorn и python3-cryptography (опционально caddy и
+  fail2ban). Debian 12 со штатным apt не поддерживается (Werkzeug 2.2.2 без scrypt) и явно
+  отклоняется до внесения изменений.
 - Управление пользователями: только администратором сервера через CLI sudo notes-admin.
   Самостоятельной регистрации нет; при первом входе требуется сменить временный пароль.
 
@@ -23,16 +23,20 @@ Notes & ToDo (Standalone) — v1.0.0
 
 - Текстовые заметки и списки ToDo с двумя колонками («Сделать» и «Готово»), переносом
   стрелками и переупорядочиванием пунктов внутри колонки.
-- 16 встроенных групп пунктов ToDo с 3D-иконками (включая «Гастрономия» и «Прочее»),
-  пользовательские группы с автоматическим подбором уникальных цветов, фильтрация по группе
-  и список 5 последних использованных групп.
+- 16 встроенных групп пунктов ToDo с 3D-иконками (включая WebP-спрайт sprite.webp, группы
+  «Гастрономия» и «Прочее»), пользовательские группы с автоматическим подбором уникальных
+  цветов, фильтрация по группе и список 5 последних использованных групп.
 - Опциональные количества в пунктах ToDo: диалог переноса с кнопками −/+, автоматический
   пересчёт остатка, возврат пункта при обнулении, суммирование дубликатов при добавлении и
   при массовых операциях.
-- Закрепление заметок (личное для получателей), цветовые метки, поиск без учёта регистра
-  (включая кириллицу) по заголовку, тексту, пунктам, названиям групп и владельцу.
+- Закрепление заметок (личное для получателей), цветовые метки, курсорная пагинация и поиск
+  без учёта регистра (включая кириллицу) по заголовку, тексту, пунктам, названиям групп и
+  владельцу.
 - Личный справочник контактов и совместный доступ к заметкам с правами read (только чтение)
   и write (чтение и изменение).
+- Встроенный зашифрованный автобэкап в Cloudflare R2 / Backblaze B2 / S3 (AES-256-GCM +
+  HKDF-SHA256, systemd-таймер notes-backup.timer, CLI notes-backup) плюс локальные backup.sh
+  и restore.sh.
 - Светлая и тёмная тема с защитой от принудительной инверсии цветов (Auto-Dark) в мобильных
   браузерах.
 
@@ -202,6 +206,31 @@ delete-user).
     # сохранить старые сессии (не рекомендуется):
     sudo bash restore.sh --keep-sessions /root/notes-backup.db
 
+[Зашифрованный облачный автобэкап в Cloudflare R2 / S3 (notes-backup)]
+
+Установщик также ставит CLI /usr/local/sbin/notes-backup, юнит notes-backup.service, таймер
+notes-backup.timer (каждые 15 минут) и шаблон /etc/notes-webapp/backup.env (0600 root:root,
+недоступен веб-процессу notesapp). Снапшоты сжимаются (gzip) и шифруются на клиенте
+(HKDF-SHA256 + AES-256-GCM, уникальная соль и nonce на каждый снапшот), а облако видит
+только шифротекст.
+
+    sudo notes-backup init-key                 # сгенерирует 256-битный ключ (сохраните в менеджер паролей!)
+    sudo nano /etc/notes-webapp/backup.env     # впишите BACKUP_S3_ENDPOINT, BACKUP_S3_BUCKET, ключи и BACKUP_ENABLED=1
+    sudo notes-backup test                     # проверит снапшот, шифрование и S3/R2
+    sudo notes-backup run --force              # выполнит первый бэкап сразу
+    sudo systemctl enable --now notes-backup.timer
+
+Проверка, список и восстановление из облака (или перенос на новый VPS):
+
+    sudo notes-backup status
+    sudo notes-backup list
+    sudo notes-backup restore --latest --to /tmp/check-notes.db && sudo rm -f /tmp/check-notes.db
+    sudo notes-backup restore --latest --yes
+
+Офлайн-расшифровка скачанного .db.gz.nwbk без S3:
+
+    python3 server/backup.py decrypt notes-YYYYMMDDTHHMMSSZ-xxxxxxxxxxxx.db.gz.nwbk restored.db
+
 Удаление
 --------
 
@@ -214,7 +243,8 @@ delete-user).
     # Полное удаление вместе с БД, бэкапами, конфигом и пользователем notesapp
     sudo bash uninstall.sh --purge-data --restore-caddy
 
-Системные пакеты (python3-flask, gunicorn, caddy, fail2ban) при удалении не трогаются.
+- Системные пакеты (python3-flask, gunicorn, python3-cryptography, caddy, fail2ban) при
+  удалении не трогаются.
 
 Пути и настройки
 ----------------
@@ -224,12 +254,18 @@ delete-user).
   /opt/notes-webapp/server, /opt/notes-webapp/public
       код приложения (только чтение для сервиса)
   /etc/notes-webapp/notes.env           переменные окружения (0640 root:notesapp)
+  /etc/notes-webapp/backup.env          настройки зашифрованного S3/R2 бэкапа (0600
+                                        root:root)
   /etc/notes-webapp/examples/           готовые примеры конфигов Caddy и Nginx
   /var/lib/notes-webapp/notes.db        база SQLite (WAL)
-  /var/backups/notes-webapp/            автоматические и ручные бэкапы (0600 root:root)
+  /var/backups/notes-webapp/            автоматические и ручные локальные бэкапы (0600
+                                        root:root)
   /usr/local/sbin/notes-admin           CLI управления пользователями
+  /usr/local/sbin/notes-backup          CLI зашифрованного S3/R2 бэкапа и восстановления
   /etc/systemd/system/notes-webapp.service
-      systemd-юнит с песочницей
+      systemd-юнит приложения с песочницей
+  /etc/systemd/system/notes-backup.timer
+      опциональный systemd-таймер автобэкапа (раз в 15 минут)
 
 После правки /etc/notes-webapp/notes.env перезапустите сервис: sudo systemctl restart
 notes-webapp.

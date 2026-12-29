@@ -1,0 +1,8 @@
+#!/bin/bash
+# notes-webapp encrypted S3/R2 backup & restore CLI:
+#   init-key [--rotate] | status | test | run [--force] [--if-enabled] |
+#   list | restore (--latest | --key KEY) [--to FILE] [--yes] | decrypt IN OUT
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+[ "$(id -u)" -eq 0 ] || { echo "run with sudo" >&2; exit 1; }
+exec /usr/bin/python3 -I /opt/notes-webapp/server/backup.py "$@"

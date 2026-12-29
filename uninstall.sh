@@ -179,15 +179,17 @@ if command -v systemctl >/dev/null 2>&1; then
     if systemctl is-enabled --quiet notes-webapp 2>/dev/null; then
         systemctl disable notes-webapp >/dev/null 2>&1 || true
     fi
+    systemctl disable --now notes-backup.timer >/dev/null 2>&1 || true
+    systemctl stop notes-backup.service >/dev/null 2>&1 || true
 fi
-rm -f /etc/systemd/system/notes-webapp.service
+rm -f /etc/systemd/system/notes-webapp.service /etc/systemd/system/notes-backup.service /etc/systemd/system/notes-backup.timer
 if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload
-    systemctl reset-failed notes-webapp >/dev/null 2>&1 || true
+    systemctl reset-failed notes-webapp notes-backup >/dev/null 2>&1 || true
 fi
 
-# Remove application files and admin CLI.
-rm -rf /opt/notes-webapp /usr/local/sbin/notes-admin /etc/notes-webapp/examples
+# Remove application files and CLIs.
+rm -rf /opt/notes-webapp /usr/local/sbin/notes-admin /usr/local/sbin/notes-backup /etc/notes-webapp/examples
 
 # Remove fail2ban rules if present.
 F2B_CHANGED=0
@@ -261,7 +263,7 @@ elif [ -f "$CADDYFILE" ]; then
 fi
 
 if [ "$DATA_MODE" = "purge" ]; then
-    rm -rf /var/lib/notes-webapp /var/backups/notes-webapp
+    rm -rf /var/lib/notes-webapp /var/lib/notes-backup /var/backups/notes-webapp
     USER_DELETED_OK=1
     if [ "$CREATED_USER_BY_US" -eq 1 ]; then
         if id notesapp >/dev/null 2>&1; then
@@ -288,4 +290,4 @@ if [ "$DATA_MODE" = "purge" ]; then
 else
     echo "notes-webapp removed. Data and config preserved in /var/lib/notes-webapp, /var/backups/notes-webapp and /etc/notes-webapp/notes.env"
 fi
-echo "note: apt packages (python3-flask, gunicorn, caddy, fail2ban) were not removed."
+echo "note: apt packages (python3-flask, gunicorn, python3-cryptography, caddy, fail2ban) were not removed."

@@ -259,7 +259,7 @@ fi
 [ "$(id -u)" -eq 0 ] || { echo "error: run with sudo" >&2; exit 1; }
 
 SRC=$(cd "$(dirname "$0")" && pwd)
-for req in server/app.py server/envfile.py server/manage.py public/index.html deploy/notes-admin deploy/notes-webapp.service.template deploy/notes.env.template; do
+for req in server/app.py server/backup.py server/envfile.py server/manage.py public/index.html deploy/notes-admin deploy/notes-backup deploy/notes-backup.service deploy/notes-backup.timer deploy/backup.env.template deploy/notes-webapp.service.template deploy/notes.env.template; do
     [ -f "$SRC/$req" ] || { echo "error: missing $req in $SRC" >&2; exit 1; }
 done
 if [ -n "$(find "$SRC/public" "$SRC/server" "$SRC/deploy" -type l -print -quit)" ]; then
@@ -609,7 +609,7 @@ command -v apt-get >/dev/null 2>&1 || {
     exit 1
 }
 
-PKGS=(python3-flask gunicorn)
+PKGS=(python3-flask gunicorn python3-cryptography)
 if [ "$CONFIGURE_CADDY" -eq 1 ] && ! command -v caddy >/dev/null 2>&1; then
     PKGS+=(caddy)
 fi
@@ -761,6 +761,14 @@ UNIT_BAK=""
 ADMIN_CLI_MODIFIED=0
 ADMIN_CLI_HAD_FILE=0
 ADMIN_CLI_BAK=""
+BACKUP_CLI_MODIFIED=0
+BACKUP_CLI_HAD_FILE=0
+BACKUP_CLI_BAK=""
+BACKUP_UNIT_MODIFIED=0
+BACKUP_UNIT_HAD_SVC=0
+BACKUP_UNIT_HAD_TMR=0
+BACKUP_SVC_BAK=""
+BACKUP_TMR_BAK=""
 CADDY_MODIFIED=0
 CADDY_HAD_FILE=0
 CADDY_BAK_TMP=""
@@ -779,6 +787,10 @@ UFW_OPENED=()
 UFW_TRACKED_NEW=()
 UNIT_FILE=/etc/systemd/system/notes-webapp.service
 ADMIN_CLI_FILE=/usr/local/sbin/notes-admin
+BACKUP_CLI_FILE=/usr/local/sbin/notes-backup
+BACKUP_SVC_FILE=/etc/systemd/system/notes-backup.service
+BACKUP_TMR_FILE=/etc/systemd/system/notes-backup.timer
+BACKUP_ENV_FILE=/etc/notes-webapp/backup.env
 F2B_FILTER=/etc/fail2ban/filter.d/notes-webapp.conf
 F2B_JAIL=/etc/fail2ban/jail.d/notes-webapp.local
 
@@ -787,6 +799,9 @@ cleanup_temp_backups() {
     [ -n "$ENV_BAK" ] && rm -f "$ENV_BAK" || true
     [ -n "$UNIT_BAK" ] && rm -f "$UNIT_BAK" || true
     [ -n "$ADMIN_CLI_BAK" ] && rm -f "$ADMIN_CLI_BAK" || true
+    [ -n "$BACKUP_CLI_BAK" ] && rm -f "$BACKUP_CLI_BAK" || true
+    [ -n "$BACKUP_SVC_BAK" ] && rm -f "$BACKUP_SVC_BAK" || true
+    [ -n "$BACKUP_TMR_BAK" ] && rm -f "$BACKUP_TMR_BAK" || true
     [ -n "$CADDY_BAK_TMP" ] && rm -f "$CADDY_BAK_TMP" || true
     [ -n "$F2B_FILTER_BAK" ] && rm -f "$F2B_FILTER_BAK" || true
     [ -n "$F2B_JAIL_BAK" ] && rm -f "$F2B_JAIL_BAK" || true
@@ -878,6 +893,26 @@ on_exit() {
             else
                 rm -f "$ADMIN_CLI_FILE" || rb_err=1
             fi
+        fi
+        if [ "$BACKUP_CLI_MODIFIED" -eq 1 ]; then
+            if [ "$BACKUP_CLI_HAD_FILE" -eq 1 ] && [ -n "$BACKUP_CLI_BAK" ] && [ -f "$BACKUP_CLI_BAK" ]; then
+                cp -a "$BACKUP_CLI_BAK" "$BACKUP_CLI_FILE" || rb_err=1
+            else
+                rm -f "$BACKUP_CLI_FILE" || rb_err=1
+            fi
+        fi
+        if [ "$BACKUP_UNIT_MODIFIED" -eq 1 ]; then
+            if [ "$BACKUP_UNIT_HAD_SVC" -eq 1 ] && [ -n "$BACKUP_SVC_BAK" ] && [ -f "$BACKUP_SVC_BAK" ]; then
+                cp -a "$BACKUP_SVC_BAK" "$BACKUP_SVC_FILE" || rb_err=1
+            else
+                rm -f "$BACKUP_SVC_FILE" || rb_err=1
+            fi
+            if [ "$BACKUP_UNIT_HAD_TMR" -eq 1 ] && [ -n "$BACKUP_TMR_BAK" ] && [ -f "$BACKUP_TMR_BAK" ]; then
+                cp -a "$BACKUP_TMR_BAK" "$BACKUP_TMR_FILE" || rb_err=1
+            else
+                rm -f "$BACKUP_TMR_FILE" || rb_err=1
+            fi
+            systemctl daemon-reload >/dev/null 2>&1 || rb_err=1
         fi
         if [ "$ENV_MODIFIED" -eq 1 ]; then
             if [ "$ENV_HAD_FILE" -eq 1 ] && [ -n "$ENV_BAK" ] && [ -f "$ENV_BAK" ]; then
@@ -1147,6 +1182,35 @@ fi
 ADMIN_CLI_MODIFIED=1
 install -m 0755 "$SRC/deploy/notes-admin" "$ADMIN_CLI_FILE"
 sed -i 's/\r$//' "$ADMIN_CLI_FILE"
+
+# Encrypted S3/R2 backup CLI, systemd unit/timer and 0600 root:root config template (never overwrites existing secrets).
+if [ -f "$BACKUP_CLI_FILE" ]; then
+    BACKUP_CLI_HAD_FILE=1
+    BACKUP_CLI_BAK=$(mktemp /tmp/notes-backup.bak.XXXXXX)
+    cp -a "$BACKUP_CLI_FILE" "$BACKUP_CLI_BAK"
+fi
+BACKUP_CLI_MODIFIED=1
+install -m 0755 "$SRC/deploy/notes-backup" "$BACKUP_CLI_FILE"
+sed -i 's/\r$//' "$BACKUP_CLI_FILE"
+
+if [ -f "$BACKUP_SVC_FILE" ]; then
+    BACKUP_UNIT_HAD_SVC=1
+    BACKUP_SVC_BAK=$(mktemp /tmp/notes-backup.service.bak.XXXXXX)
+    cp -a "$BACKUP_SVC_FILE" "$BACKUP_SVC_BAK"
+fi
+if [ -f "$BACKUP_TMR_FILE" ]; then
+    BACKUP_UNIT_HAD_TMR=1
+    BACKUP_TMR_BAK=$(mktemp /tmp/notes-backup.timer.bak.XXXXXX)
+    cp -a "$BACKUP_TMR_FILE" "$BACKUP_TMR_BAK"
+fi
+BACKUP_UNIT_MODIFIED=1
+install -m 0644 "$SRC/deploy/notes-backup.service" "$BACKUP_SVC_FILE"
+install -m 0644 "$SRC/deploy/notes-backup.timer" "$BACKUP_TMR_FILE"
+sed -i 's/\r$//' "$BACKUP_SVC_FILE" "$BACKUP_TMR_FILE"
+if [ ! -e "$BACKUP_ENV_FILE" ]; then
+    install -m 0600 -o root -g root "$SRC/deploy/backup.env.template" "$BACKUP_ENV_FILE"
+    sed -i 's/\r$//' "$BACKUP_ENV_FILE"
+fi
 
 EXAMPLES_DIR=/etc/notes-webapp/examples
 EXAMPLES_SUBPATH="${SUBPATH:-/notes}"
@@ -1457,4 +1521,5 @@ echo "  sudo notes-admin reset-password <username> --gen-password"
 echo "  sudo notes-admin delete-user <username>"
 echo "  sudo bash \"$SRC/backup.sh\""
 echo "  sudo bash \"$SRC/restore.sh\" <backup.db>"
+echo "  sudo notes-backup init-key   # optional encrypted S3/R2 auto-backup (see /etc/notes-webapp/backup.env)"
 echo "  journalctl -u notes-webapp -f"

@@ -155,11 +155,21 @@ class AuthTests(Base):
             logging.getLogger("notes").setLevel(logging.INFO)
             try:
                 self.login(self.client(), "evil\nWARNING LOGIN_FAIL ip=1.2.3.4", "whatever1")
+                # L1: IPv6 %scope_id in REMOTE_ADDR must never inject log lines/tokens
+                self.client().post(
+                    "/api/auth/login",
+                    json={"username": "bob", "password": "wrong-pass"},
+                    headers=CSRF,
+                    environ_base={"REMOTE_ADDR": "fe80::1%x user=forged"},
+                )
             finally:
                 logging.getLogger("notes").setLevel(logging.CRITICAL)
-        self.assertEqual(len(cm.output), 1)
-        self.assertNotIn("\n", cm.output[0])
+        self.assertEqual(len(cm.output), 2)
+        for line in cm.output:
+            self.assertNotIn("\n", line)
+            self.assertNotIn("forged", line)
         self.assertRegex(cm.output[0], r"^WARNING:notes:LOGIN_FAIL ip=127\.0\.0\.1 user=[A-Za-z0-9_.@?-]*$")
+        self.assertRegex(cm.output[1], r"^WARNING:notes:LOGIN_FAIL ip=- user=bob$")
 
     def test_password_change_required_lock_and_change(self):
         self.provision("carol")
@@ -324,14 +334,95 @@ class RateLimitTests(Base):
         self.assertErr(sc.get("/api/notes?q=test"), 429, "RATE_LIMITED")
         self.assertEqual(sc.get("/api/notes").status_code, 200)
 
-        # 5) EXPLAIN QUERY PLAN confirms custom_groups join uses INTEGER PRIMARY KEY (no SCAN cg) (M2)
+        # 5) EXPLAIN QUERY PLAN on actual list_notes CTE SQL confirms indexed auth resolution + PK group lookup (H1 + M2)
         with self.db() as db:
-            plan = [r["detail"] for r in db.execute(
-                "EXPLAIN QUERY PLAN SELECT n.id FROM notes n WHERE " + app_mod.ITEM_SEARCH_EXISTS,
-                {"q": "test"}).fetchall()]
-        joined = " | ".join(plan)
-        self.assertIn("SEARCH cg USING INTEGER PRIMARY KEY", joined, joined)
-        self.assertNotIn("SCAN cg", joined, joined)
+            for scope in ("all", "mine", "shared"):
+                for with_q in (False, True):
+                    sql = app_mod.build_list_notes_sql(scope, with_q=with_q)
+                    plan = [r["detail"] for r in db.execute(
+                        "EXPLAIN QUERY PLAN " + sql,
+                        {"uid": 1, "limit_plus": 101, "offset": 0, "q": "test"}).fetchall()]
+                    joined = " | ".join(plan)
+                    self.assertIn("MATERIALIZE auth", joined, (scope, with_q, joined))
+                    self.assertNotIn("SCAN notes", joined, (scope, with_q, joined))
+                    self.assertNotIn("SCAN n ", joined, (scope, with_q, joined))
+                    self.assertNotIn("SCAN cg", joined, (scope, with_q, joined))
+                    if with_q:
+                        self.assertIn("SEARCH cg USING INTEGER PRIMARY KEY", joined, (scope, joined))
+
+    def test_v20_auth_hardening_scrypt_cap_change_pw_user_limit_and_sessions(self):
+        from unittest import mock
+
+        # H2 (#147): SCRYPT_SEM capped at 2 concurrent derivations
+        self.assertEqual(U.SCRYPT_SEM._value, 2)
+
+        # M1 + M2 (#146): change-password validates newPassword BEFORE verify_password, enforces user_limiter across IPs
+        uapp = create_app({"DB_PATH": self.db_path, "PUBLIC_DIR": self.public,
+                           "RATE_LIMIT_MAX": 100, "RATE_LIMIT_USER_MAX": 3, "AUTH_RATE_MAX": 10,
+                           "MAX_SESSIONS_PER_USER": 3, "RATE_LIMIT_WINDOW": 60})
+        uapp.testing = True
+        self.provision("cp_user")
+        c = uapp.test_client()
+        self.assertEqual(c.post("/api/auth/login", json={"username": "cp_user", "password": PW},
+                                headers=CSRF).status_code, 200)
+        # Invalid newPassword rejects with 400 and 0 verify_password calls
+        with mock.patch.object(U, "verify_password", wraps=U.verify_password) as spy_ver:
+            for bad_new in ("short", PW, "CP_USER", "x" * 129):
+                r = c.post("/api/auth/change-password", json={"currentPassword": PW, "newPassword": bad_new}, headers=CSRF)
+                self.assertErr(r, 400, "VALIDATION_ERROR")
+            self.assertEqual(spy_ver.call_count, 0)
+        # Wrong currentPassword across rotating IPs triggers user_limiter (429 RATE_LIMITED)
+        for k in range(3):
+            r = c.post("/api/auth/change-password",
+                       json={"currentPassword": "wrong-pass", "newPassword": NEW_PW},
+                       headers=CSRF, environ_base={"REMOTE_ADDR": f"10.2.0.{k + 1}"})
+            self.assertErr(r, 401, "INVALID_CREDENTIALS")
+        r_blk = c.post("/api/auth/change-password",
+                       json={"currentPassword": PW, "newPassword": NEW_PW},
+                       headers=CSRF, environ_base={"REMOTE_ADDR": "10.2.0.99"})
+        self.assertErr(r_blk, 429, "RATE_LIMITED")
+
+        # M2: SCRYPT_SEM timeout returns 503 AUTH_BUSY with Retry-After instead of blocking forever
+        self.provision("busy_user")
+        orig_timeout = U.SCRYPT_TIMEOUT
+        U.SCRYPT_TIMEOUT = 0.05
+        self.assertTrue(U.SCRYPT_SEM.acquire(blocking=False))
+        self.assertTrue(U.SCRYPT_SEM.acquire(blocking=False))
+        try:
+            rb = uapp.test_client().post("/api/auth/login", json={"username": "busy_user", "password": PW}, headers=CSRF)
+            self.assertErr(rb, 503, "AUTH_BUSY")
+            self.assertGreaterEqual(int(rb.headers.get("Retry-After", "0")), 1)
+        finally:
+            U.SCRYPT_SEM.release()
+            U.SCRYPT_SEM.release()
+            U.SCRYPT_TIMEOUT = orig_timeout
+
+        # M2: MAX_SESSIONS_PER_USER caps active sessions (evicts oldest) + AUTH_RATE_MAX throttles repeated valid logins
+        self.provision("sess_user")
+        clients = []
+        for idx in range(5):
+            sc = uapp.test_client()
+            r = sc.post("/api/auth/login", json={"username": "sess_user", "password": PW},
+                        headers=CSRF, environ_base={"REMOTE_ADDR": f"10.3.0.{idx + 1}"})
+            self.assertEqual(r.status_code, 200)
+            clients.append(sc)
+        with self.db() as db:
+            uid = db.execute("SELECT id FROM users WHERE username = 'sess_user'").fetchone()[0]
+            cnt = db.execute("SELECT COUNT(*) FROM sessions WHERE user_id = ?", (uid,)).fetchone()[0]
+        self.assertEqual(cnt, 3)
+        self.assertErr(clients[0].get("/api/auth/me"), 401, "UNAUTHORIZED")
+        self.assertErr(clients[1].get("/api/auth/me"), 401, "UNAUTHORIZED")
+        for sc in clients[2:]:
+            self.assertEqual(sc.get("/api/auth/me").status_code, 200)
+
+        # Total auth budget throttles valid logins past AUTH_RATE_MAX (10)
+        for idx in range(5, 10):
+            r = uapp.test_client().post("/api/auth/login", json={"username": "sess_user", "password": PW},
+                                        headers=CSRF, environ_base={"REMOTE_ADDR": f"10.3.0.{idx + 1}"})
+            self.assertEqual(r.status_code, 200)
+        r_cap = uapp.test_client().post("/api/auth/login", json={"username": "sess_user", "password": PW},
+                                        headers=CSRF, environ_base={"REMOTE_ADDR": "10.3.0.99"})
+        self.assertErr(r_cap, 429, "RATE_LIMITED")
 
 
 class RequestHygieneTests(Base):
@@ -1198,6 +1289,42 @@ class ItemsTests(Base):
         eggs2 = [x for x in r_rest.get_json()["items"] if x["text"].casefold() == "яйца"]
         self.assertEqual([(x["status"], x["quantity"]) for x in eggs2], [("to_buy", "9")])
 
+    def test_v20_case2_conservation_and_zero_qty_non_numeric_unit_reject(self):
+        c = self.active_user("v20_items")
+        note = c.post("/api/notes", json={"type": "todo", "title": "v20"}, headers=CSRF).get_json()["note"]
+        base = f"/api/notes/{note['id']}/items"
+
+        # M3(a): to_buy "" (implicit 1) + bought "2", increase bought 2 -> 3 consumes to_buy row (total conserved: 3)
+        c.post(base, json={"text": "Яблоки", "quantity": ""}, headers=CSRF)
+        ab = c.post(base, json={"text": "Яблоки", "quantity": "2", "status": "bought"}, headers=CSRF).get_json()["item"]
+        r1 = c.patch(f"{base}/{ab['id']}", json={"quantity": "3"}, headers=CSRF).get_json()
+        apples = [(x["status"], x["quantity"]) for x in r1["items"] if x["text"] == "Яблоки"]
+        self.assertEqual(apples, [("bought", "3")])
+
+        # M3(a2): to_buy "" + bought "" -> increase bought "" -> "2" consumes to_buy row
+        c.post(base, json={"text": "Груши", "quantity": ""}, headers=CSRF)
+        gb = c.post(base, json={"text": "Груши", "quantity": "", "status": "bought"}, headers=CSRF).get_json()["item"]
+        r2 = c.patch(f"{base}/{gb['id']}", json={"quantity": "2"}, headers=CSRF).get_json()
+        pears = [(x["status"], x["quantity"]) for x in r2["items"] if x["text"] == "Груши"]
+        self.assertEqual(pears, [("bought", "2")])
+
+        # M3(b): to_buy "5 кг" + bought "10" -> reduce 10 -> 8 ("7 кг", "8") -> undo 8 -> 10 restores ("5 кг", "10")
+        c.post(base, json={"text": "Мука", "quantity": "5 кг"}, headers=CSRF)
+        fb = c.post(base, json={"text": "Мука", "quantity": "10", "status": "bought"}, headers=CSRF).get_json()["item"]
+        r_down = c.patch(f"{base}/{fb['id']}", json={"quantity": "8"}, headers=CSRF).get_json()
+        flour_down = [(x["status"], x["quantity"]) for x in r_down["items"] if x["text"] == "Мука"]
+        self.assertEqual(flour_down, [("to_buy", "7 кг"), ("bought", "8")])
+        r_up = c.patch(f"{base}/{fb['id']}", json={"quantity": "10"}, headers=CSRF).get_json()
+        flour_up = [(x["status"], x["quantity"]) for x in r_up["items"] if x["text"] == "Мука"]
+        self.assertEqual(flour_up, [("to_buy", "5 кг"), ("bought", "10")])
+
+        # L2: 0-qty return with incompatible unit on non-numeric bought item ("пачка" -> "0 кг") returns 400
+        pack = c.post(base, json={"text": "Масло", "quantity": "пачка", "status": "bought"}, headers=CSRF).get_json()["item"]
+        self.assertErr(c.patch(f"{base}/{pack['id']}", json={"quantity": "0 кг"}, headers=CSRF), 400, "VALIDATION_ERROR")
+        # Plain "0" still returns it to to_buy preserving "пачка"
+        ok_ret = c.patch(f"{base}/{pack['id']}", json={"quantity": "0"}, headers=CSRF).get_json()
+        self.assertEqual((ok_ret["item"]["status"], ok_ret["item"]["quantity"]), ("to_buy", "пачка"))
+
     def test_reorder_items_full_subset_noop_conflicts_and_auth(self):
         owner = self.active_user("reord_owner")
         reader = self.active_user("reord_reader")
@@ -1549,7 +1676,7 @@ class StaticTests(Base):
         r = app.test_client().get("/")
         self.assertErr(r, 404, "NOT_FOUND")
 
-    def test_group_png_icons_served(self):
+    def test_group_webp_sprite_served_and_cached(self):
         import app as app_mod
         import groups as G
 
@@ -1557,19 +1684,39 @@ class StaticTests(Base):
         app = create_app({"DB_PATH": self.db_path, "PUBLIC_DIR": real_pub,
                           "COOKIE_SECURE": False, "TRUST_PROXY": False})
         client = app.test_client()
-        expected_keys = [k for k, _, _ in G.BUILTIN_GROUPS] + ["custom"]
-        self.assertEqual(len(expected_keys), 17)
-        for key in expected_keys:
-            disk_path = os.path.join(real_pub, "img", "groups", f"{key}.png")
-            self.assertTrue(os.path.isfile(disk_path), disk_path)
-            r = client.get(f"/img/groups/{key}.png")
-            try:
-                self.assertEqual(r.status_code, 200, key)
-                self.assertEqual(r.headers["Content-Type"], "image/png", key)
-                data = r.get_data()
-                self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"), key)
-            finally:
-                r.close()
+        self.assertEqual(len(G.BUILTIN_GROUPS), 16)
+        sprite_path = os.path.join(real_pub, "img", "groups", "sprite.webp")
+        self.assertTrue(os.path.isfile(sprite_path), sprite_path)
+
+        # Unversioned WebP: served as image/webp with valid RIFF/WEBP header and short 5m cache
+        r = client.get("/img/groups/sprite.webp")
+        try:
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.headers["Content-Type"], "image/webp")
+            self.assertIn("max-age=300", r.headers.get("Cache-Control", ""))
+            self.assertNotIn("immutable", r.headers.get("Cache-Control", ""))
+            data = r.get_data()
+            self.assertEqual(data[:4], b"RIFF")
+            self.assertEqual(data[8:12], b"WEBP")
+        finally:
+            r.close()
+
+        # Versioned WebP (?v=21): served with 1-year immutable Cache-Control
+        r_ver = client.get("/img/groups/sprite.webp?v=21")
+        try:
+            self.assertEqual(r_ver.status_code, 200)
+            self.assertEqual(r_ver.headers["Content-Type"], "image/webp")
+            self.assertEqual(r_ver.headers.get("Cache-Control"), "public, max-age=31536000, immutable")
+        finally:
+            r_ver.close()
+
+        # HTML/JS/CSS keep Cache-Control: no-cache even with ?v=
+        r_js = client.get("/js/app.js?v=21")
+        try:
+            self.assertEqual(r_js.status_code, 200)
+            self.assertEqual(r_js.headers.get("Cache-Control"), "no-cache")
+        finally:
+            r_js.close()
 
 
 class StartupTests(Base):
@@ -2115,6 +2262,36 @@ class GroupsTests(Base):
         # Alice's API view still renders the orphaned group safely as "other"
         a_view = alice.get(f"/api/notes/{alice_note['id']}").get_json()["note"]
         self.assertEqual(next(x for x in a_view["items"] if x["id"] == a_it["id"])["groupKey"], "other")
+        # L3 (#146): orphaned custom group key matches search for «Прочее»
+        q_other = alice.get("/api/notes?q=Прочее").get_json()["notes"]
+        self.assertIn(alice_note["id"], [n["id"] for n in q_other])
+
+        # H1 (#146): zero-note attacker triggers 0 cf_contains calls on victim's private notes across all scopes
+        import db as db_mod
+        from unittest import mock
+
+        victim = self.active_user("v20_victim")
+        attacker = self.active_user("v20_attacker")
+        for idx in range(5):
+            vn = victim.post("/api/notes", json={"type": "todo", "title": f"Secret-{idx}", "content": "needle_secret"},
+                             headers=CSRF).get_json()["note"]
+            victim.post(f"/api/notes/{vn['id']}/items", json={"text": f"PrivateItem-{idx}"}, headers=CSRF)
+        orig_cf = db_mod._cf_contains
+        calls = []
+
+        def spy_cf(hay, needle):
+            calls.append((hay, needle))
+            return orig_cf(hay, needle)
+
+        with mock.patch.object(db_mod, "_cf_contains", side_effect=spy_cf):
+            for scope in ("all", "mine", "shared"):
+                res = attacker.get(f"/api/notes?scope={scope}&q=needle_secret")
+                self.assertEqual((res.status_code, res.get_json()["notes"]), (200, []))
+            self.assertEqual(calls, [], f"expected 0 cross-tenant cf_contains calls, got {len(calls)}")
+            # Sanity: spy actually fires when searching the owner's own notes
+            vres = victim.get("/api/notes?scope=mine&q=needle_secret")
+            self.assertEqual(len(vres.get_json()["notes"]), 5)
+            self.assertGreater(len(calls), 0)
 
         # M1b: delete_user resets shared items, bumps version, and touches affected notes
         bob_cg2 = bob.post("/api/groups", json={"name": "ПередУдалением"}, headers=CSRF).get_json()["group"]

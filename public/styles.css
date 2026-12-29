@@ -676,6 +676,16 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   user-select: none;
   pointer-events: none;
 }
+.grp-icon-sprite {
+  display: block;
+  flex: none;
+  background-image: url('./img/groups/sprite.webp?v=21');
+  background-repeat: no-repeat;
+  background-size: 1700% 100%;
+  background-position: calc(var(--grp-idx, 15) * 6.25%) 0;
+  user-select: none;
+  pointer-events: none;
+}
 .grp-badge {
   display: inline-grid;
   place-items: center;
@@ -1281,11 +1291,12 @@ select.input:disabled { cursor: not-allowed; opacity: .6; }
   .app:not(.is-editing) .editor-pane { display: none; }
   .sidebar { border-right: 0; }
   .back-btn { display: inline-flex; }
+  .input, .input.sm, select.input { font-size: 16px; }
   .editor-head { padding: 10px 14px 8px; padding-top: max(10px, env(safe-area-inset-top)); }
   .title-input { font-size: 22px; }
   .editor-actions { width: 100%; justify-content: space-between; gap: 6px; }
   .editor-toolbar { gap: 8px; }
-  .content-input { padding: 16px 14px; }
+  .content-input { padding: 16px 14px; font-size: 16px; }
   .text-footer { padding-left: 14px; padding-right: 14px; }
   .user-name { max-width: 110px; }
 }

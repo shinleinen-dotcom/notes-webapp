@@ -44,7 +44,7 @@ def _unescape_unquoted(s):
     return "".join(out)
 
 
-def _logical_lines(text):
+def _logical_lines(text, *, strict=False):
     """Join physical lines that end with an unescaped backslash continuation."""
     raw_lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     out = []
@@ -57,6 +57,8 @@ def _logical_lines(text):
                 continue
         bs = len(line) - len(line.rstrip("\\"))
         if bs % 2 == 1:
+            if strict:
+                raise ValueError("Unsupported trailing backslash line continuation in EnvironmentFile")
             buf.append(line[:-1])
         else:
             if buf:
@@ -70,7 +72,7 @@ def _logical_lines(text):
     return out
 
 
-def parse_env_value(raw):
+def parse_env_value(raw, *, strict=False):
     """Parse a single-line systemd EnvironmentFile value; reject unclosed multiline quotes."""
     val = raw.strip()
     if not val:
@@ -83,27 +85,29 @@ def parse_env_value(raw):
         if len(val) < 2 or val[-1] != "'":
             raise ValueError("unclosed single-quoted value in env file (multiline quotes unsupported)")
         return val[1:-1]
+    if strict and ("\\" in val or '"' in val or "'" in val):
+        raise ValueError("Unsupported unquoted backslash or quote in EnvironmentFile value")
     return _unescape_unquoted(val)
 
 
-def parse_env_text(text):
+def parse_env_text(text, *, strict=False):
     """Parse EnvironmentFile text into {KEY: effective_value} (last definition wins)."""
     env = {}
-    for line in _logical_lines(text):
+    for line in _logical_lines(text, strict=strict):
         stripped = line.strip()
         if not stripped or stripped.startswith(("#", ";")) or "=" not in line:
             continue
         k, v = line.split("=", 1)
         k = k.strip()
         if KEY_NAME_RE.fullmatch(k):
-            env[k] = parse_env_value(v)
+            env[k] = parse_env_value(v, strict=strict)
     return env
 
 
-def parse_env_file(path):
+def parse_env_file(path, *, strict=False):
     """Read and parse a systemd EnvironmentFile into {KEY: effective_value}."""
     with open(path, "r", encoding="utf-8", newline="") as fh:
-        return parse_env_text(fh.read())
+        return parse_env_text(fh.read(), strict=strict)
 
 
 def _validate_plain_value(name, value):

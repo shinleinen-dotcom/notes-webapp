@@ -1,0 +1,40 @@
+[Unit]
+Description=notes-webapp encrypted SQLite backup to S3/R2
+After=network-online.target notes-webapp.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /opt/notes-webapp/server/backup.py run --if-enabled
+StateDirectory=notes-backup
+StateDirectoryMode=0700
+RuntimeDirectory=notes-backup
+RuntimeDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=120
+MemoryHigh=96M
+MemoryMax=128M
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
+ProtectSystem=strict
+ReadWritePaths=-/var/lib/notes-webapp
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallFilter=@setuid @chown
+SystemCallErrorNumber=EPERM
+RemoveIPC=yes

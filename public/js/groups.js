@@ -1,11 +1,13 @@
-// Built-in shopping/ToDo groups, 3D illustrated PNG icons, and dynamic canvas color tinting
-// for user-defined custom groups.
-// Strictly CSP- & XSS-safe: relative ./img/groups/*.png URLs and data:image/png canvas cache
-// (zero innerHTML, zero external URLs).
+// Built-in shopping/ToDo groups, 3D illustrated WebP sprite sheet, and dynamic canvas color
+// tinting for user-defined custom groups.
+// Strictly CSP- & XSS-safe: single relative ./img/groups/sprite.webp URL (CSS background-position
+// for the 16 built-in tiles, canvas slice of tile 16 -> data:image/png cache for custom groups).
 
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
-const ICON_VERSION = '13';
-const CUSTOM_ICON_SRC = `./img/groups/custom.png?v=${ICON_VERSION}`;
+const SPRITE_VERSION = '21';
+const SPRITE_COLS = 17;
+const CUSTOM_TILE_INDEX = 16;
+const SPRITE_SRC = `./img/groups/sprite.webp?v=${SPRITE_VERSION}`;
 
 export const BUILTIN_GROUPS = Object.freeze([
   { key: 'vegetables', name: 'Овощи и зелень', color: '#16a34a', builtin: true, isOwner: false },
@@ -27,7 +29,9 @@ export const BUILTIN_GROUPS = Object.freeze([
 ]);
 
 const BUILTIN_MAP = new Map(BUILTIN_GROUPS.map((g) => [g.key, g]));
+const BUILTIN_INDEX = new Map(BUILTIN_GROUPS.map((g, idx) => [g.key, idx]));
 const FALLBACK_OTHER = BUILTIN_MAP.get('other');
+const FALLBACK_OTHER_INDEX = BUILTIN_INDEX.get('other');
 export const DEFAULT_RECENT_PAD = Object.freeze([
   'vegetables', 'fruits', 'dairy', 'bakery', 'meat', 'grocery', 'other',
 ]);
@@ -97,41 +101,42 @@ export function resolveRecentKeys(groups, recentKeys) {
 }
 
 /* ------------------------------------------------------------------ *
- * Dynamic 3D tag color tinting cache for custom groups
+ * Sprite rendering (CSS background-position) & dynamic 3D tag tinting
  * ------------------------------------------------------------------ */
 
 const tintedCache = new Map();
-let baseCustomPromise = null;
+let spritePromise = null;
 
-function loadBaseCustomImage() {
-  if (baseCustomPromise) return baseCustomPromise;
-  baseCustomPromise = new Promise((resolve) => {
+function loadSpriteImage() {
+  if (spritePromise) return spritePromise;
+  spritePromise = new Promise((resolve) => {
     const img = new Image();
     img.decoding = 'async';
     img.onload = () => resolve(img);
     img.onerror = () => {
-      baseCustomPromise = null;
+      spritePromise = null;
       resolve(null);
     };
-    img.src = CUSTOM_ICON_SRC;
+    img.src = SPRITE_SRC;
   });
-  return baseCustomPromise;
+  return spritePromise;
 }
 
-function getTintedTagUrl(baseImg, hex) {
+function getTintedTagUrl(spriteImg, hex) {
   const key = hex.toLowerCase();
   if (tintedCache.has(key)) return tintedCache.get(key);
-  if (!baseImg) return null;
+  if (!spriteImg) return null;
   try {
-    const w = baseImg.naturalWidth || 96;
-    const h = baseImg.naturalHeight || 96;
+    const tileW = Math.round(spriteImg.naturalWidth / SPRITE_COLS) || 96;
+    const tileH = spriteImg.naturalHeight || 96;
+    const sx = CUSTOM_TILE_INDEX * tileW;
     const canvas = document.createElement('canvas');
-    canvas.width = w;
-    canvas.height = h;
+    canvas.width = tileW;
+    canvas.height = tileH;
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
-    ctx.drawImage(baseImg, 0, 0, w, h);
-    const imgData = ctx.getImageData(0, 0, w, h);
+    ctx.drawImage(spriteImg, sx, 0, tileW, tileH, 0, 0, tileW, tileH);
+    const imgData = ctx.getImageData(0, 0, tileW, tileH);
     const d = imgData.data;
     const tr = parseInt(key.slice(1, 3), 16);
     const tg = parseInt(key.slice(3, 5), 16);
@@ -167,13 +172,17 @@ function getTintedTagUrl(baseImg, hex) {
   }
 }
 
-export function createGroupIcon(groupOrKey, options = {}) {
-  const opts = typeof options === 'number' ? { size: options } : (options || {});
-  const size = Number.isFinite(opts.size) && opts.size > 0 ? opts.size : 24;
-  const isObj = groupOrKey !== null && typeof groupOrKey === 'object';
-  const key = isObj ? String(groupOrKey.key || 'other') : String(groupOrKey || 'other');
-  const isCustom = isObj ? (!groupOrKey.builtin || key.startsWith('custom:')) : key.startsWith('custom:');
+function createSpriteEl(tileIndex, size) {
+  const span = document.createElement('span');
+  span.className = 'grp-icon-sprite';
+  span.style.width = `${size}px`;
+  span.style.height = `${size}px`;
+  span.style.setProperty('--grp-idx', String(tileIndex));
+  span.setAttribute('aria-hidden', 'true');
+  return span;
+}
 
+function createTintedImgEl(url, size) {
   const img = document.createElement('img');
   img.className = 'grp-icon-img';
   img.alt = '';
@@ -182,25 +191,34 @@ export function createGroupIcon(groupOrKey, options = {}) {
   img.width = size;
   img.height = size;
   img.setAttribute('aria-hidden', 'true');
+  img.src = url;
+  return img;
+}
+
+export function createGroupIcon(groupOrKey, options = {}) {
+  const opts = typeof options === 'number' ? { size: options } : (options || {});
+  const size = Number.isFinite(opts.size) && opts.size > 0 ? opts.size : 24;
+  const isObj = groupOrKey !== null && typeof groupOrKey === 'object';
+  const key = isObj ? String(groupOrKey.key || 'other') : String(groupOrKey || 'other');
+  const isCustom = isObj ? (!groupOrKey.builtin || key.startsWith('custom:')) : key.startsWith('custom:');
 
   if (!isCustom) {
-    const safeKey = BUILTIN_MAP.has(key) ? key : 'other';
-    img.src = `./img/groups/${safeKey}.png?v=${ICON_VERSION}`;
-    return img;
+    const idx = BUILTIN_INDEX.has(key) ? BUILTIN_INDEX.get(key) : FALLBACK_OTHER_INDEX;
+    return createSpriteEl(idx, size);
   }
 
   const hex = safeHexColor(isObj ? groupOrKey.color : opts.color).toLowerCase();
   const cached = tintedCache.get(hex);
-  if (cached) {
-    img.src = cached;
-  } else {
-    img.src = CUSTOM_ICON_SRC;
-    loadBaseCustomImage().then((baseImg) => {
-      const tintedUrl = getTintedTagUrl(baseImg, hex);
-      if (tintedUrl && img.src !== tintedUrl) img.src = tintedUrl;
-    });
-  }
-  return img;
+  if (cached) return createTintedImgEl(cached, size);
+
+  const placeholder = createSpriteEl(CUSTOM_TILE_INDEX, size);
+  loadSpriteImage().then((spriteImg) => {
+    const tintedUrl = getTintedTagUrl(spriteImg, hex);
+    if (tintedUrl && placeholder.parentNode) {
+      placeholder.replaceWith(createTintedImgEl(tintedUrl, size));
+    }
+  });
+  return placeholder;
 }
 
 export function createGroupBadge(group, { size = 24, showTitle = false } = {}) {

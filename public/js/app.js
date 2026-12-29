@@ -1,4 +1,4 @@
-import { api, ApiError } from './api.js';
+import { api, ApiError } from './api.js?v=22';
 import {
   customGroupId,
   normalizeGroups,
@@ -7,7 +7,7 @@ import {
   safeHexColor,
   createGroupIcon,
   createGroupBadge,
-} from './groups.js';
+} from './groups.js?v=22';
 
 /* ------------------------------------------------------------------ *
  * Constants & helpers
@@ -26,6 +26,12 @@ const PERM_LABELS = { read: 'Только чтение', write: 'Чтение и
 const SAVE_DELAY = 450;
 const SEARCH_DELAY = 250;
 const RETRY_DELAY = 5000;
+const POLL_INTERVAL = 10000;
+const DRAFT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const DRAFT_MAX_CHARS = 260000;
+const TAB_ID = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+  ? crypto.randomUUID()
+  : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 const USERNAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{2,31}$/;
 const ITEM_TEXT_MAX = 300;
 const ITEM_QTY_MAX = 64;
@@ -398,22 +404,30 @@ const state = {
   loadingMore: false,
   hasMore: false,
   totalNotes: 0,
-  listLoadedOffset: 0,
+  nextCursor: null,
   listError: '',
   searchTimer: null,
 
   activeId: null,
   note: null, // NoteDetail of the open note (local edits applied)
   openSeq: 0,
+  navSeq: 0,
   creating: false,
+  pollTimer: null,
+  pollInFlight: false,
+  pollAbort: null,
 
   // Autosave pipeline (always refers to the active note).
   pending: {},
   pendingNoteId: null,
+  inFlightFields: {},
+  draftBaseVersion: null,
+  recoveredDraftKeys: new Map(), // noteId -> Set<localStorage key>
   saveTimer: null,
   retryTimer: null,
   saveChain: Promise.resolve(true),
   saveInFlightNoteId: null,
+  saveInFlightKeepalive: false,
   saveState: 'saved',
   saveError: '',
   noteConflict: null, // { noteId, serverNote } when 409 VERSION_CONFLICT pauses autosave
@@ -427,7 +441,7 @@ const state = {
 
   addGroupKey: 'other',
   groupFilter: 'all',
-  groupMenu: { open: false, mode: 'add', anchor: null, itemId: null },
+  groupMenu: { open: false, seq: 0, mode: 'add', anchor: null, itemId: null },
   filterMoreOpen: false,
   groupBusy: false,
   drag: null,
@@ -737,15 +751,18 @@ function bindPasswordForm(form, onSuccess) {
       showError(problem.message, problem.field);
       return;
     }
+    const gen = state.sessionGen;
     busy = true;
     submit.disabled = true;
     submit.classList.add('loading');
     errorBox.hidden = true;
     try {
       const { user } = await api.changePassword(currentPassword, newPassword);
+      if (gen !== state.sessionGen) return;
       reset();
       onSuccess(user);
     } catch (err) {
+      if (gen !== state.sessionGen) return;
       if (isUnauthorized(err)) {
         onUnauthorized();
         return;
@@ -792,17 +809,25 @@ dom.pwDialogCancel.addEventListener('click', () => closeModal(dom.pwDialog));
 
 async function logout(button) {
   if (button.disabled) return;
+  const gen = state.sessionGen;
+  const uid = state.user && Number.isInteger(state.user.id) ? state.user.id : null;
   button.disabled = true;
   try {
-    if (state.note && !(await ensureSaved('Выйти без сохранения'))) return;
+    if (state.note) {
+      const saved = await ensureSaved('Выйти без сохранения');
+      if (!saved || gen !== state.sessionGen) return;
+    }
     try {
       await api.logout();
     } catch (err) {
+      if (gen !== state.sessionGen) return;
       if (!(err instanceof ApiError && err.status === 401)) {
         toast(err.message || 'Не удалось выйти', 'error');
         return;
       }
     }
+    if (gen !== state.sessionGen && (!state.user || state.user.id !== uid)) return;
+    purgeUserLocalDrafts(uid);
     resetWorkspace();
     showAuth();
   } finally {
@@ -828,6 +853,7 @@ function enterApp(user) {
   }
   state.sessionGen += 1;
   state.user = user;
+  pruneExpiredLocalDrafts();
   dom.userName.textContent = user.username;
   dom.userAvatar.textContent = (user.username || '?').charAt(0).toUpperCase();
   dom.authNotice.hidden = true;
@@ -836,9 +862,13 @@ function enterApp(user) {
   closeEditor();
   setFilterUI();
   loadNotes();
+  startNotePolling();
 }
 
 function resetWorkspace() {
+  stopNotePolling();
+  abortActivePoll();
+  state.pollInFlight = false;
   clearTimeout(state.saveTimer);
   clearTimeout(state.retryTimer);
   clearTimeout(state.searchTimer);
@@ -858,16 +888,22 @@ function resetWorkspace() {
   state.loadingMore = false;
   state.hasMore = false;
   state.totalNotes = 0;
-  state.listLoadedOffset = 0;
+  state.nextCursor = null;
   state.openSeq += 1;
+  state.navSeq += 1;
   state.activeId = null;
   state.note = null;
+  state.creating = false;
   state.pending = {};
   state.pendingNoteId = null;
+  state.inFlightFields = {};
+  state.draftBaseVersion = null;
+  state.recoveredDraftKeys = new Map();
   state.saveTimer = null;
   state.retryTimer = null;
   state.saveChain = Promise.resolve(true);
   state.saveInFlightNoteId = null;
+  state.saveInFlightKeepalive = false;
   state.saveState = 'saved';
   state.saveError = '';
   state.keepalivePending = null;
@@ -880,6 +916,11 @@ function resetWorkspace() {
   clearFlash();
   state.mobileView = 'list';
   state.historyPushed = false;
+  dom.newText.disabled = false;
+  dom.newShopping.disabled = false;
+  dom.emptyNewText.disabled = false;
+  dom.emptyNewShopping.disabled = false;
+  dom.deleteBtn.disabled = false;
   dom.userName.textContent = '';
   dom.userAvatar.textContent = '';
   dom.search.value = '';
@@ -1023,31 +1064,61 @@ function sortNotes() {
 }
 
 async function loadNotes({ append = false, preserveCount = false } = {}) {
-  if (append && (state.loadingMore || state.listLoading || !state.hasMore)) return;
+  if (append && (state.loadingMore || state.listLoading || !state.hasMore || !state.nextCursor)) return;
   const gen = state.sessionGen;
   const seq = append ? state.listSeq : ++state.listSeq;
   if (!append) {
     if (state.listAbort) state.listAbort.abort();
     const controller = new AbortController();
     const prevScroll = preserveCount ? dom.noteList.scrollTop : 0;
-    const limit = preserveCount ? Math.min(200, Math.max(NOTES_PAGE_LIMIT, state.notes.length)) : NOTES_PAGE_LIMIT;
+    const prevCount = state.notes.length;
+    const targetCount = preserveCount
+      ? Math.min(2000, Math.max(NOTES_PAGE_LIMIT, prevCount))
+      : NOTES_PAGE_LIMIT;
     state.listAbort = controller;
     state.listLoading = true;
     state.loadingMore = false;
-    if (!preserveCount) state.hasMore = false;
+    if (!preserveCount) {
+      state.hasMore = false;
+      state.nextCursor = null;
+    }
     state.listError = '';
     renderList();
     try {
-      const res = await api.listNotes(
-        { type: state.filter, scope: state.scope, q: state.query, limit, offset: 0 },
-        { signal: controller.signal },
-      );
-      if (gen !== state.sessionGen || seq !== state.listSeq) return;
-      const incoming = Array.isArray(res.notes) ? res.notes : [];
-      state.notes = incoming.map((n) => overlayActive(toSummary(n)));
-      state.listLoadedOffset = incoming.length;
-      state.hasMore = Boolean(res.hasMore);
-      state.totalNotes = Number.isInteger(res.total) ? res.total : state.notes.length;
+      const collected = [];
+      const seen = new Set();
+      let cursor = null;
+      let hasMore = false;
+      let total = null;
+      let pages = 0;
+      const maxPages = Math.ceil(targetCount / 200) + 1;
+      while (collected.length < targetCount && pages < maxPages) {
+        pages += 1;
+        const pageLimit = Math.min(200, targetCount - collected.length);
+        const res = await api.listNotes(
+          { type: state.filter, scope: state.scope, q: state.query, limit: pageLimit, cursor },
+          { signal: controller.signal },
+        );
+        if (gen !== state.sessionGen || seq !== state.listSeq) return;
+        const batch = Array.isArray(res.notes) ? res.notes : [];
+        for (const n of batch) {
+          if (!seen.has(n.id)) {
+            seen.add(n.id);
+            collected.push(overlayActive(toSummary(n)));
+          }
+        }
+        hasMore = Boolean(res.hasMore && res.nextCursor);
+        cursor = hasMore ? res.nextCursor : null;
+        if (total === null && Number.isInteger(res.total)) total = res.total;
+        if (!preserveCount || !hasMore || batch.length === 0) break;
+      }
+      state.notes = collected;
+      state.nextCursor = cursor;
+      state.hasMore = hasMore;
+      state.totalNotes = total !== null ? total : state.notes.length;
+      if (preserveCount && prevCount > 2000 && collected.length < prevCount && hasMore) {
+        toast('Список обновлён с начала');
+      }
     } catch (err) {
       if (gen !== state.sessionGen || seq !== state.listSeq || (err && err.name === 'AbortError')) return;
       if (handleSessionError(err)) return;
@@ -1071,20 +1142,23 @@ async function loadNotes({ append = false, preserveCount = false } = {}) {
       scope: state.scope,
       q: state.query,
       limit: NOTES_PAGE_LIMIT,
-      offset: state.listLoadedOffset,
+      cursor: state.nextCursor,
     });
     if (gen !== state.sessionGen || seq !== state.listSeq) return;
     const rawIncoming = Array.isArray(res.notes) ? res.notes : [];
-    state.listLoadedOffset += rawIncoming.length;
     const incoming = rawIncoming.map((n) => overlayActive(toSummary(n)));
-    const seen = new Set(state.notes.map((n) => n.id));
+    const idxById = new Map(state.notes.map((n, idx) => [n.id, idx]));
     for (const item of incoming) {
-      if (!seen.has(item.id)) {
-        seen.add(item.id);
+      const existingIdx = idxById.get(item.id);
+      if (existingIdx !== undefined) {
+        state.notes[existingIdx] = item;
+      } else {
+        idxById.set(item.id, state.notes.length);
         state.notes.push(item);
       }
     }
-    state.hasMore = Boolean(res.hasMore);
+    state.nextCursor = res.hasMore && res.nextCursor ? res.nextCursor : null;
+    state.hasMore = Boolean(state.nextCursor);
     state.totalNotes = Number.isInteger(res.total) ? res.total : state.notes.length;
   } catch (err) {
     if (gen !== state.sessionGen || seq !== state.listSeq) return;
@@ -1226,7 +1300,7 @@ for (const pill of dom.filters) {
     state.filter = pill.dataset.filter;
     setFilterUI();
     state.notes = [];
-    state.listLoadedOffset = 0;
+    state.nextCursor = null;
     loadNotes();
   });
 }
@@ -1237,7 +1311,7 @@ for (const pill of dom.scopes) {
     state.scope = pill.dataset.scope;
     setFilterUI();
     state.notes = [];
-    state.listLoadedOffset = 0;
+    state.nextCursor = null;
     loadNotes();
   });
 }
@@ -1297,13 +1371,198 @@ function setSaveState(next, error = '') {
   dom.saveRetry.hidden = next !== 'error' || isNoteConflicted();
 }
 
+function draftStoragePrefix(noteId) {
+  if (!state.user || !Number.isInteger(state.user.id) || !Number.isInteger(noteId)) return null;
+  return `notes-draft:${state.user.id}:${noteId}:`;
+}
+
+function legacyDraftStorageKey(noteId) {
+  if (!state.user || !Number.isInteger(state.user.id) || !Number.isInteger(noteId)) return null;
+  return `notes-draft:${state.user.id}:${noteId}`;
+}
+
+function draftStorageKey(noteId) {
+  const prefix = draftStoragePrefix(noteId);
+  return prefix ? `${prefix}${TAB_ID}` : null;
+}
+
+function getCombinedDraftFields(noteId) {
+  const out = {};
+  if (state.saveInFlightNoteId === noteId && state.inFlightFields) Object.assign(out, state.inFlightFields);
+  if (state.pendingNoteId === noteId && state.pending) Object.assign(out, state.pending);
+  return out;
+}
+
+function hasAnyDraft(noteId) {
+  return Object.keys(getCombinedDraftFields(noteId)).length > 0;
+}
+
+function noteFieldMatchesServer(key, localVal, serverVal) {
+  if (key === 'title') {
+    return String(localVal ?? '').trim() === String(serverVal ?? '').trim();
+  }
+  return localVal === serverVal;
+}
+
+function saveLocalDraft(noteId, baseVersionOverride = null) {
+  const key = draftStorageKey(noteId);
+  if (!key) return;
+  const combined = getCombinedDraftFields(noteId);
+  const editable = {};
+  for (const k of ['title', 'content', 'color']) {
+    if (k in combined) editable[k] = combined[k];
+  }
+  if (Object.keys(editable).length === 0) return;
+  if (Number.isInteger(baseVersionOverride) && baseVersionOverride > 0) {
+    state.draftBaseVersion = baseVersionOverride;
+  } else if (state.draftBaseVersion === null && state.note && state.note.id === noteId && Number.isInteger(state.note.version)) {
+    state.draftBaseVersion = state.note.version;
+  }
+  try {
+    const payload = JSON.stringify({
+      tabId: TAB_ID,
+      baseVersion: Number.isInteger(state.draftBaseVersion) && state.draftBaseVersion > 0 ? state.draftBaseVersion : null,
+      fields: editable,
+      savedAt: Date.now(),
+    });
+    if (payload.length <= DRAFT_MAX_CHARS) {
+      window.localStorage.setItem(key, payload);
+    } else {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    /* localStorage blocked or quota exceeded — drop any older stale copy */
+    try { window.localStorage.removeItem(key); } catch { /* ignore */ }
+  }
+}
+
+function parseStoredDraft(raw) {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || !parsed.fields || typeof parsed.fields !== 'object') return null;
+    const savedAt = typeof parsed.savedAt === 'number' && Number.isFinite(parsed.savedAt) ? parsed.savedAt : 0;
+    if (savedAt > 0 && Date.now() - savedAt > DRAFT_MAX_AGE_MS) return null;
+    const fields = {};
+    if (typeof parsed.fields.title === 'string') fields.title = parsed.fields.title;
+    if (typeof parsed.fields.content === 'string') fields.content = parsed.fields.content;
+    if (typeof parsed.fields.color === 'string' && COLORS.includes(parsed.fields.color)) fields.color = parsed.fields.color;
+    if (Object.keys(fields).length === 0) return null;
+    return {
+      tabId: typeof parsed.tabId === 'string' ? parsed.tabId : '',
+      baseVersion: Number.isInteger(parsed.baseVersion) && parsed.baseVersion > 0 ? parsed.baseVersion : null,
+      fields,
+      savedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function pruneExpiredLocalDrafts() {
+  try {
+    const toRemove = [];
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i);
+      if (!k || !k.startsWith('notes-draft:')) continue;
+      if (!parseStoredDraft(window.localStorage.getItem(k))) toRemove.push(k);
+    }
+    for (const k of toRemove) window.localStorage.removeItem(k);
+  } catch { /* ignore */ }
+}
+
+function purgeUserLocalDrafts(userId) {
+  if (!Number.isInteger(userId)) return;
+  const prefix = `notes-draft:${userId}:`;
+  try {
+    const toRemove = [];
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i);
+      if (k && k.startsWith(prefix)) toRemove.push(k);
+    }
+    for (const k of toRemove) window.localStorage.removeItem(k);
+  } catch { /* ignore */ }
+}
+
+function loadLocalDraft(noteId) {
+  const prefix = draftStoragePrefix(noteId);
+  const legacyKey = legacyDraftStorageKey(noteId);
+  if (!prefix || !legacyKey) return null;
+  try {
+    const candidates = [];
+    const staleKeys = [];
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i);
+      if (!k || (k !== legacyKey && !k.startsWith(prefix))) continue;
+      const parsed = parseStoredDraft(window.localStorage.getItem(k));
+      if (parsed) candidates.push({ key: k, ...parsed });
+      else staleKeys.push(k);
+    }
+    for (const k of staleKeys) window.localStorage.removeItem(k);
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => {
+      if (a.tabId === TAB_ID && b.tabId !== TAB_ID) return -1;
+      if (b.tabId === TAB_ID && a.tabId !== TAB_ID) return 1;
+      return b.savedAt - a.savedAt;
+    });
+    return candidates[0];
+  } catch {
+    return null;
+  }
+}
+
+function trackRecoveredDraftKey(noteId, key) {
+  if (!key || !Number.isInteger(noteId)) return;
+  let set = state.recoveredDraftKeys.get(noteId);
+  if (!set) {
+    set = new Set();
+    state.recoveredDraftKeys.set(noteId, set);
+  }
+  set.add(key);
+}
+
+function clearLocalDraft(noteId, { allTabs = false } = {}) {
+  const key = draftStorageKey(noteId);
+  if (!key) return;
+  try {
+    window.localStorage.removeItem(key);
+    const recovered = state.recoveredDraftKeys.get(noteId);
+    if (recovered) {
+      for (const rk of recovered) window.localStorage.removeItem(rk);
+      state.recoveredDraftKeys.delete(noteId);
+    }
+    if (allTabs) {
+      const prefix = draftStoragePrefix(noteId);
+      const legacyKey = legacyDraftStorageKey(noteId);
+      const toRemove = [];
+      for (let i = 0; i < window.localStorage.length; i += 1) {
+        const k = window.localStorage.key(i);
+        if (k && (k === legacyKey || (prefix && k.startsWith(prefix)))) toRemove.push(k);
+      }
+      for (const k of toRemove) window.localStorage.removeItem(k);
+    }
+  } catch { /* ignore */ }
+}
+
+function markNoteMutated(note) {
+  if (!note) return;
+  note.mutationSeq = (note.mutationSeq || 0) + 1;
+  abortActivePoll();
+}
+
 function queueSave(fields, delay = SAVE_DELAY) {
   if (!state.note) return;
   if (state.pendingNoteId !== state.note.id) {
     state.pending = {};
     state.pendingNoteId = state.note.id;
+    if (state.saveInFlightNoteId !== state.note.id) state.draftBaseVersion = null;
+  }
+  if (state.draftBaseVersion === null && hasEditableNoteFields(fields) && Number.isInteger(state.note.version)) {
+    state.draftBaseVersion = state.note.version;
   }
   Object.assign(state.pending, fields);
+  markNoteMutated(state.note);
+  saveLocalDraft(state.note.id);
   clearTimeout(state.retryTimer);
   if (isNoteConflicted(state.note.id)) {
     clearTimeout(state.saveTimer);
@@ -1335,8 +1594,12 @@ async function flushSave() {
       return true;
     }
     if (isNoteConflicted(state.pendingNoteId)) return false;
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
     const noteId = state.pendingNoteId;
     const fields = state.pending;
+    state.saveInFlightNoteId = noteId;
+    state.inFlightFields = { ...fields };
     state.pending = {};
     state.saveChain = doSave(noteId, fields);
     const savedOk = await state.saveChain;
@@ -1346,6 +1609,45 @@ async function flushSave() {
 
 function hasEditableNoteFields(obj) {
   return 'title' in obj || 'content' in obj || 'color' in obj;
+}
+
+function fastForwardCleanEditor(active, serverNote, { skipFields = null } = {}) {
+  if (!active || !serverNote || active.id !== serverNote.id) return;
+  const skipped = (k) => Boolean(skipFields && (skipFields instanceof Set ? skipFields.has(k) : k in skipFields));
+  if (Number.isInteger(serverNote.version) && serverNote.version > 0) active.version = serverNote.version;
+  if (!skipped('title')) active.title = serverNote.title ?? '';
+  if (!skipped('content')) active.content = serverNote.content ?? '';
+  if (!skipped('color')) active.color = safeColor(serverNote.color);
+  if (serverNote.updatedAt) active.updatedAt = serverNote.updatedAt;
+  if (state.note === active) {
+    if (!skipped('title') && dom.titleInput.value !== active.title) dom.titleInput.value = active.title;
+    if (active.type === 'text' && !skipped('content') && dom.contentInput.value !== active.content) {
+      dom.contentInput.value = active.content;
+      updateCounter();
+    } else if (active.type === 'todo' && Array.isArray(serverNote.items)) {
+      const gen = state.sessionGen;
+      const seq = state.openSeq;
+      const snapMutSeq = active.mutationSeq || 0;
+      const snapReorderSeq = active.reorderSeq || 0;
+      if ((active.pendingOpCount || 0) > 0 || state.busyItems.size > 0 || active.bulkBusy) {
+        refreshActiveNote();
+      } else {
+        const snapItems = serverNote.items;
+        enqueueItemOp(active, async () => {
+          if (gen !== state.sessionGen || seq !== state.openSeq || state.note !== active) return;
+          if ((active.mutationSeq || 0) !== snapMutSeq || (active.reorderSeq || 0) !== snapReorderSeq
+            || state.busyItems.size > 0 || active.bulkBusy) {
+            refreshActiveNote();
+            return;
+          }
+          applyServerItems(active, snapItems);
+          renderItems();
+        }, { mutate: false });
+      }
+    }
+    renderControls();
+    renderMeta();
+  }
 }
 
 async function doSave(noteId, fields) {
@@ -1360,35 +1662,92 @@ async function doSave(noteId, fields) {
     parts = [{ pinned }, rest];
   }
   state.saveInFlightNoteId = noteId;
+  state.saveInFlightKeepalive = false;
+  state.inFlightFields = { ...fields };
+  if (active) markNoteMutated(active);
+  let anyEditableConfirmed = false;
   try {
     let note = null;
     for (const part of parts) {
       const payload = { ...part };
+      const partEditable = hasEditableNoteFields(part);
       const curActive = state.note && state.note.id === noteId ? state.note : active;
-      if (hasEditableNoteFields(part) && curActive && typeof curActive.version === 'number') {
+      if (partEditable && curActive && typeof curActive.version === 'number') {
         payload.expectedVersion = curActive.version;
       }
-      ({ note } = await api.patchNote(noteId, payload));
+      const useKeepalive = document.visibilityState === 'hidden';
+      state.saveInFlightKeepalive = useKeepalive;
+      if (useKeepalive) {
+        state.keepalivePending = {
+          noteId,
+          version: partEditable
+            ? (payload.expectedVersion ?? (curActive ? curActive.version : null))
+            : (curActive ? curActive.version : null),
+        };
+      }
+      ({ note } = await api.patchNote(noteId, payload, { keepalive: useKeepalive }));
       if (gen !== state.sessionGen) return false;
-      if (note && curActive && Number.isInteger(note.version) && note.version > 0) {
-        curActive.version = note.version;
+      for (const k of Object.keys(part)) delete state.inFlightFields[k];
+      if (note && curActive) {
+        markNoteMutated(curActive);
+        if (partEditable) {
+          anyEditableConfirmed = true;
+          if (Number.isInteger(note.version) && note.version > 0) {
+            curActive.version = note.version;
+            if (state.pendingNoteId === noteId && hasEditableNoteFields(getCombinedDraftFields(noteId))) {
+              saveLocalDraft(noteId, note.version);
+            } else {
+              state.draftBaseVersion = note.version;
+            }
+          }
+        } else if (
+          Number.isInteger(note.version)
+          && Number.isInteger(curActive.version)
+          && note.version !== curActive.version
+        ) {
+          // Pin-only PATCH returned a newer server version edited elsewhere:
+          // fast-forward a clean editor, or preserve our old baseVersion so editable drafts still get 409!
+          const hasEditableDraftNow = hasEditableNoteFields(getCombinedDraftFields(noteId));
+          if (!hasEditableDraftNow) {
+            fastForwardCleanEditor(curActive, note);
+          }
+        }
       }
     }
-    applyServerNote(note);
-    if (state.note && state.note.id === noteId && !hasPending() && !state.saveTimer) setSaveState('saved');
+    state.inFlightFields = {};
+    if (state.saveInFlightNoteId === noteId) {
+      state.saveInFlightNoteId = null;
+      state.saveInFlightKeepalive = false;
+    }
+    if (state.keepalivePending && state.keepalivePending.noteId === noteId && !hasPending()) {
+      state.keepalivePending = null;
+    }
+    applyServerNote(note, { allowVersionAdvance: anyEditableConfirmed });
+    if (state.note && state.note.id === noteId && !hasPending() && !state.saveTimer) {
+      state.draftBaseVersion = null;
+      clearLocalDraft(noteId);
+      setSaveState('saved');
+    } else if (state.pendingNoteId === noteId && hasPending()) {
+      saveLocalDraft(noteId);
+    }
     return true;
   } catch (err) {
     if (gen !== state.sessionGen) return false;
     if (handleSessionError(err)) return false;
     if (isNotFound(err)) {
+      state.inFlightFields = {};
       if (state.pendingNoteId === noteId) state.pending = {};
+      state.draftBaseVersion = null;
       removeNoteLocally(noteId);
       toast('Заметка удалена или доступ к ней закрыт', 'error');
       return true;
     }
     if (isForbidden(err)) {
       // Permission was revoked/downgraded: these edits can never be saved.
+      state.inFlightFields = {};
       if (state.pendingNoteId === noteId) state.pending = {};
+      state.draftBaseVersion = null;
+      clearLocalDraft(noteId);
       toast(`${err.message || 'Доступ только для чтения'} — изменения не сохранены`, 'error');
       if (state.note && state.note.id === noteId) {
         setSaveState('saved');
@@ -1397,14 +1756,21 @@ async function doSave(noteId, fields) {
       return true;
     }
     // Put the unsent fields back unless newer values were typed meanwhile.
+    const remaining = { ...state.inFlightFields };
+    state.inFlightFields = {};
+    if (state.saveInFlightNoteId === noteId) {
+      state.saveInFlightNoteId = null;
+      state.saveInFlightKeepalive = false;
+    }
     if (state.note && state.note.id === noteId) {
       if (state.pendingNoteId !== noteId) {
         state.pending = {};
         state.pendingNoteId = noteId;
       }
-      for (const [key, value] of Object.entries(fields)) {
+      for (const [key, value] of Object.entries(remaining)) {
         if (!(key in state.pending)) state.pending[key] = value;
       }
+      saveLocalDraft(noteId);
       if (isVersionConflict(err)) {
         const msg = 'Заметка изменена на другом устройстве';
         showNoteConflict(noteId);
@@ -1431,17 +1797,21 @@ async function doSave(noteId, fields) {
     }
     return false;
   } finally {
-    if (state.saveInFlightNoteId === noteId) state.saveInFlightNoteId = null;
+    if (state.saveInFlightNoteId === noteId) {
+      state.saveInFlightNoteId = null;
+      state.saveInFlightKeepalive = false;
+      state.inFlightFields = {};
+    }
   }
 }
 
-function applyServerNote(note) {
+function applyServerNote(note, { allowVersionAdvance = true } = {}) {
   if (!note || typeof note !== 'object') return;
   const n = state.note;
   if (n && n.id === note.id) {
     // Editable fields stay local (they may be newer); take server metadata.
     n.updatedAt = note.updatedAt;
-    if (Number.isInteger(note.version) && note.version > 0) n.version = note.version;
+    if (allowVersionAdvance && Number.isInteger(note.version) && note.version > 0) n.version = note.version;
     const permission = normPermission(note);
     const roleChanged = permission !== n.permission;
     n.permission = permission;
@@ -1468,7 +1838,10 @@ function discardPending() {
   clearTimeout(state.saveTimer);
   clearTimeout(state.retryTimer);
   state.saveTimer = null;
+  if (state.pendingNoteId !== null) clearLocalDraft(state.pendingNoteId);
+  if (state.note) clearLocalDraft(state.note.id);
   state.pending = {};
+  state.draftBaseVersion = null;
   clearNoteConflict();
   if (state.note) setSaveState('saved');
 }
@@ -1483,19 +1856,24 @@ async function resolveConflictKeep() {
     const { note: fresh } = await api.getNote(note.id);
     if (gen !== state.sessionGen || state.note !== note || !isNoteConflicted(note.id)) return;
     normalizeNote(fresh);
-    if (Number.isInteger(fresh.version) && fresh.version > 0) note.version = fresh.version;
+    if (Number.isInteger(fresh.version) && fresh.version > 0) {
+      note.version = fresh.version;
+      state.draftBaseVersion = fresh.version;
+    }
     clearNoteConflict();
     if (state.pendingNoteId !== note.id) {
       state.pending = {};
       state.pendingNoteId = note.id;
     }
-    if (!hasPending()) {
-      state.pending.title = note.title;
-      if (note.type === 'text') state.pending.content = note.content;
-      state.pending.color = note.color;
-    }
+    // Persist the full displayed note state so non-pending fields cannot diverge
+    // from the server copy and silently overwrite remote edits on a later keystroke.
+    state.pending.title = note.title;
+    if (note.type === 'text') state.pending.content = note.content;
+    state.pending.color = note.color;
+    saveLocalDraft(note.id, fresh.version);
     const ok = await flushSave();
     if (ok && gen === state.sessionGen && state.note === note) {
+      if (note.type === 'todo') refreshActiveNote();
       toast('Ваши изменения сохранены');
     }
   } catch (err) {
@@ -1569,6 +1947,7 @@ function canEdit() {
 }
 
 function closeEditor() {
+  abortActivePoll();
   cancelDrag();
   closeGroupMenus({ restoreFocus: false });
   clearNoteConflict();
@@ -1598,9 +1977,23 @@ function closeEditor() {
 }
 
 function removeNoteLocally(noteId) {
-  const existed = state.notes.some((n) => n.id === noteId);
+  clearLocalDraft(noteId, { allTabs: true });
+  if (state.pendingNoteId === noteId) {
+    clearTimeout(state.saveTimer);
+    clearTimeout(state.retryTimer);
+    state.saveTimer = null;
+    state.retryTimer = null;
+    state.pending = {};
+    state.pendingNoteId = null;
+    state.draftBaseVersion = null;
+    state.saveState = 'saved';
+    state.saveError = '';
+    if (state.keepalivePending && state.keepalivePending.noteId === noteId) {
+      state.keepalivePending = null;
+    }
+  }
+  if (isNoteConflicted(noteId)) clearNoteConflict();
   state.notes = state.notes.filter((n) => n.id !== noteId);
-  if (existed && state.listLoadedOffset > 0) state.listLoadedOffset -= 1;
   if (state.activeId === noteId) {
     state.openSeq += 1;
     closeEditor();
@@ -1614,7 +2007,21 @@ async function openNote(id) {
     return;
   }
   const gen = state.sessionGen;
-  if (!(await ensureSaved()) || gen !== state.sessionGen) return;
+  const navSeq = ++state.navSeq;
+  for (;;) {
+    if (!(await ensureSaved()) || gen !== state.sessionGen || navSeq !== state.navSeq) return;
+    const prevNote = state.note;
+    const chain = prevNote && prevNote.itemChain;
+    if (chain) {
+      await chain;
+      if (gen !== state.sessionGen || navSeq !== state.navSeq) return;
+    }
+    const moreItems = Boolean(state.note && state.note.itemChain && state.note.itemChain !== chain);
+    const moreEdits = hasPending() || state.saveTimer !== null || state.saveInFlightNoteId !== null;
+    if (!moreItems && !moreEdits) break;
+  }
+  clearTimeout(state.saveTimer);
+  state.saveTimer = null;
   const seq = ++state.openSeq;
   cancelDrag();
   closeGroupMenus({ restoreFocus: false });
@@ -1658,17 +2065,30 @@ async function refreshActiveNote() {
   await enqueueItemOp(note, async () => {
     note.refreshQueued = false;
     if (gen !== state.sessionGen || seq !== state.openSeq || state.note !== note) return;
+    const startMutSeq = note.mutationSeq || 0;
     try {
       const { note: fresh } = await api.getNote(note.id);
       if (gen !== state.sessionGen || seq !== state.openSeq || state.note !== note) return;
       normalizeNote(fresh);
+      if (Number.isInteger(fresh.version) && Number.isInteger(note.version) && fresh.version < note.version) return;
       const shopScroll = dom.shoppingView.scrollTop;
       const toBuyScroll = dom.listToBuy.scrollTop;
       const boughtScroll = dom.listBought.scrollTop;
       const contentScroll = dom.contentInput.scrollTop;
 
       const freshEditable = fresh.isOwner || fresh.permission === 'write';
-      const keepDraft = state.pendingNoteId === note.id && hasPending() && freshEditable;
+      const combinedDraft = getCombinedDraftFields(note.id);
+      const hasInFlight = state.saveInFlightNoteId === note.id && Object.keys(state.inFlightFields).length > 0;
+      const mutatedMeanwhile = (note.mutationSeq || 0) !== startMutSeq;
+      const keepDraft = freshEditable && (Object.keys(combinedDraft).length > 0 || hasInFlight);
+      const draftHasEditable = keepDraft && hasEditableNoteFields(combinedDraft);
+      const baseVer = state.draftBaseVersion ?? note.version;
+      const versionDiverged = draftHasEditable
+        && !hasInFlight
+        && !mutatedMeanwhile
+        && Number.isInteger(baseVer)
+        && Number.isInteger(fresh.version)
+        && fresh.version !== baseVer;
 
       note.type = fresh.type;
       note.permission = fresh.permission;
@@ -1676,17 +2096,42 @@ async function refreshActiveNote() {
       note.ownerUsername = fresh.ownerUsername;
       note.shareCount = fresh.shareCount;
       note.shares = fresh.shares;
-      note.version = fresh.version;
+      // Never advance base version across in-flight PATCHes, concurrent mutations, or unsaved editable drafts.
+      if (!versionDiverged && !hasInFlight && !mutatedMeanwhile && !draftHasEditable) {
+        note.version = fresh.version;
+      }
       note.createdAt = fresh.createdAt;
       note.updatedAt = fresh.updatedAt;
       for (const key of ['title', 'content', 'color', 'pinned']) {
-        if (!(keepDraft && key in state.pending)) note[key] = fresh[key];
+        if (key === 'pinned' && mutatedMeanwhile) continue;
+        if (!(keepDraft && key in combinedDraft) && !(mutatedMeanwhile && key in combinedDraft)) {
+          note[key] = fresh[key];
+        }
       }
-      if (!keepDraft && state.pendingNoteId === note.id) {
+      if (!freshEditable) {
         clearTimeout(state.saveTimer);
         clearTimeout(state.retryTimer);
         state.saveTimer = null;
+        state.retryTimer = null;
+        if (state.pendingNoteId === note.id) state.pending = {};
+        state.draftBaseVersion = null;
+        clearLocalDraft(note.id);
+        clearNoteConflict();
+        setSaveState('saved');
+      } else if (versionDiverged) {
+        clearTimeout(state.saveTimer);
+        state.saveTimer = null;
+        showNoteConflict(note.id);
+        state.noteConflict.serverNote = fresh;
+        if (fresh.updatedAt) {
+          dom.conflictText.textContent = `Заметка изменена на другом устройстве (${formatWhen(fresh.updatedAt)}). Выберите действие:`;
+        }
+        setSaveState('error', 'Заметка изменена на другом устройстве');
+      } else if (!keepDraft && !hasInFlight && !mutatedMeanwhile && state.saveTimer === null && state.pendingNoteId === note.id) {
+        clearTimeout(state.retryTimer);
         state.pending = {};
+        state.draftBaseVersion = null;
+        clearLocalDraft(note.id);
         clearNoteConflict();
         setSaveState('saved');
       }
@@ -1724,6 +2169,184 @@ async function refreshActiveNote() {
   });
 }
 
+function isAnyDialogOpen() {
+  return Boolean(dom.dialog.open || dom.pwDialog.open || dom.shareDialog.open || dom.transferDialog.open);
+}
+
+function canPollActiveNote(note) {
+  if (!note || !state.user || document.hidden || dom.app.hidden) return false;
+  if (navigator.onLine === false) return false;
+  if (state.note !== note || state.activeId !== note.id) return false;
+  if (isNoteConflicted(note.id)) return false;
+  if (state.pendingNoteId === note.id && (hasPending() || state.saveTimer !== null || state.saveInFlightNoteId === note.id)) {
+    return false;
+  }
+  if (state.busyItems.size > 0 || note.bulkBusy || note.refreshQueued || state.groupBusy) return false;
+  if (state.editingItemId !== null) return false;
+  if (state.drag && state.drag.active) return false;
+  if (state.groupMenu.open || state.filterMoreOpen || isAnyDialogOpen()) return false;
+  return true;
+}
+
+function hasNoteChanged(local, fresh) {
+  if (
+    local.type !== fresh.type
+    || local.title !== fresh.title
+    || local.content !== fresh.content
+    || local.color !== fresh.color
+    || local.pinned !== fresh.pinned
+    || local.permission !== fresh.permission
+    || local.isOwner !== fresh.isOwner
+    || local.version !== fresh.version
+    || local.updatedAt !== fresh.updatedAt
+    || local.shareCount !== fresh.shareCount
+  ) {
+    return true;
+  }
+  if (local.type === 'todo') {
+    const localItems = local.items.filter((i) => i.id > 0);
+    if (localItems.length !== fresh.items.length) return true;
+    for (let idx = 0; idx < fresh.items.length; idx += 1) {
+      const a = localItems[idx];
+      const b = fresh.items[idx];
+      if (
+        a.id !== b.id
+        || a.text !== b.text
+        || a.quantity !== b.quantity
+        || a.status !== b.status
+        || a.position !== b.position
+        || a.groupKey !== b.groupKey
+        || a.version !== b.version
+      ) {
+        return true;
+      }
+    }
+    const localGroups = Array.isArray(local.groups) ? local.groups : [];
+    const freshGroups = Array.isArray(fresh.groups) ? fresh.groups : [];
+    if (localGroups.length !== freshGroups.length) return true;
+    for (let idx = 0; idx < freshGroups.length; idx += 1) {
+      const a = localGroups[idx];
+      const b = freshGroups[idx];
+      if (a.key !== b.key || a.name !== b.name || a.color !== b.color || a.builtin !== b.builtin || a.isOwner !== b.isOwner) {
+        return true;
+      }
+    }
+    const localRec = Array.isArray(local.recentGroupKeys) ? local.recentGroupKeys : [];
+    const freshRec = Array.isArray(fresh.recentGroupKeys) ? fresh.recentGroupKeys : [];
+    if (localRec.length !== freshRec.length) return true;
+    for (let idx = 0; idx < freshRec.length; idx += 1) {
+      if (localRec[idx] !== freshRec[idx]) return true;
+    }
+  }
+  return false;
+}
+
+function abortActivePoll() {
+  if (state.pollAbort) {
+    try { state.pollAbort.abort(); } catch { /* ignore */ }
+    state.pollAbort = null;
+  }
+}
+
+function stopNotePolling() {
+  clearInterval(state.pollTimer);
+  state.pollTimer = null;
+  abortActivePoll();
+}
+
+function startNotePolling() {
+  stopNotePolling();
+  if (!state.user || document.hidden) return;
+  state.pollTimer = setInterval(() => {
+    pollActiveNote();
+  }, POLL_INTERVAL);
+}
+
+/** Silently polls the open note every POLL_INTERVAL ms when idle and updates only if changed. */
+async function pollActiveNote() {
+  const note = state.note;
+  if (state.pollInFlight || !canPollActiveNote(note)) return;
+  const gen = state.sessionGen;
+  const seq = state.openSeq;
+  const startMutSeq = note.mutationSeq || 0;
+  const startNoteVer = Number.isInteger(note.version) ? note.version : 0;
+  const ac = new AbortController();
+  state.pollAbort = ac;
+  const timeoutId = setTimeout(() => {
+    try { ac.abort(); } catch { /* ignore */ }
+  }, Math.max(4000, POLL_INTERVAL - 1000));
+  state.pollInFlight = true;
+  try {
+    const { note: fresh } = await api.getNote(note.id, { signal: ac.signal });
+    if (ac.signal.aborted) return;
+    if (gen !== state.sessionGen || seq !== state.openSeq || !canPollActiveNote(note)) return;
+    if ((note.mutationSeq || 0) !== startMutSeq) return;
+    normalizeNote(fresh);
+    if (Number.isInteger(fresh.version) && startNoteVer > 0 && fresh.version < startNoteVer) return;
+    if (!hasNoteChanged(note, fresh)) return;
+
+    await enqueueItemOp(note, async () => {
+      if (gen !== state.sessionGen || seq !== state.openSeq || !canPollActiveNote(note)) return;
+      if ((note.mutationSeq || 0) !== startMutSeq) return;
+      if (Number.isInteger(fresh.version) && Number.isInteger(note.version) && fresh.version < note.version) return;
+      const wasEditable = canEdit();
+      const shopScroll = dom.shoppingView.scrollTop;
+      const toBuyScroll = dom.listToBuy.scrollTop;
+      const boughtScroll = dom.listBought.scrollTop;
+      const contentScroll = dom.contentInput.scrollTop;
+
+      note.type = fresh.type;
+      note.permission = fresh.permission;
+      note.isOwner = fresh.isOwner;
+      note.ownerUsername = fresh.ownerUsername;
+      note.shareCount = fresh.shareCount;
+      note.shares = fresh.shares;
+      note.version = fresh.version;
+      note.createdAt = fresh.createdAt;
+      note.updatedAt = fresh.updatedAt;
+      note.title = fresh.title;
+      note.content = fresh.content;
+      note.color = fresh.color;
+      note.pinned = fresh.pinned;
+
+      if (dom.titleInput.value !== note.title) dom.titleInput.value = note.title;
+      renderRole();
+      renderControls();
+      renderMeta();
+      if (note.type === 'todo') {
+        syncNoteGroups(note, fresh);
+        applyServerItems(note, fresh.items);
+        renderGroupPicker();
+        renderGroupFilterBar();
+        renderItems();
+        dom.shoppingView.scrollTop = shopScroll;
+        dom.listToBuy.scrollTop = toBuyScroll;
+        dom.listBought.scrollTop = boughtScroll;
+      } else {
+        if (dom.contentInput.value !== note.content) dom.contentInput.value = note.content;
+        updateCounter();
+        dom.contentInput.scrollTop = contentScroll;
+      }
+      upsertSummary(note);
+      scheduleListRender();
+      if (wasEditable && !canEdit()) toast('Доступ изменён на «Только чтение»');
+    }, { mutate: false });
+  } catch (err) {
+    if (ac.signal.aborted || (err && err.name === 'AbortError')) return;
+    if (gen !== state.sessionGen || seq !== state.openSeq || state.note !== note) return;
+    if (handleSessionError(err)) return;
+    if (isNotFound(err)) {
+      toast('Заметка удалена или доступ к ней закрыт', 'error');
+      removeNoteLocally(note.id);
+    }
+    // Silently ignore transient network/5xx errors during background polling.
+  } finally {
+    clearTimeout(timeoutId);
+    if (state.pollAbort === ac) state.pollAbort = null;
+    state.pollInFlight = false;
+  }
+}
+
 function normalizeNote(note) {
   const permission = normPermission(note);
   note.type = normType(note.type);
@@ -1747,10 +2370,23 @@ function normalizeNote(note) {
 }
 
 function showNote(note, { preservePending = false, preserveGroups = false } = {}) {
+  if (!preservePending) {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+  }
   clearTimeout(state.retryTimer);
   cancelDrag();
   closeGroupMenus({ restoreFocus: false });
   clearNoteConflict();
+  if (state.share.note && state.share.note.id !== note.id) {
+    closeModal(dom.shareDialog);
+    state.share.note = null;
+    state.share.seq += 1;
+  }
+  if (state.transfer && state.transfer.noteId !== note.id) {
+    state.transfer = null;
+    closeModal(dom.transferDialog);
+  }
   if (!preserveGroups || state.activeId !== note.id) {
     state.addGroupKey = 'other';
     state.groupFilter = 'all';
@@ -1760,20 +2396,59 @@ function showNote(note, { preservePending = false, preserveGroups = false } = {}
   const keptSaveError = preservePending ? state.saveError : '';
   state.note = normalizeNote(note);
   if (state.note.type === 'todo') syncNoteGroups(state.note, state.note);
-  if (keptPending) {
+  const savedDraft = !keptPending && (state.note.isOwner || state.note.permission === 'write')
+    ? loadLocalDraft(state.note.id)
+    : null;
+  let restoredDraftFields = null;
+  let restoredConflictServer = null;
+  state.draftBaseVersion = null;
+  if (savedDraft) {
+    trackRecoveredDraftKey(state.note.id, savedDraft.key);
+    const diff = {};
+    for (const [k, v] of Object.entries(savedDraft.fields)) {
+      if (!noteFieldMatchesServer(k, v, state.note[k])) diff[k] = v;
+    }
+    if (Object.keys(diff).length === 0) {
+      clearLocalDraft(state.note.id);
+    } else {
+      restoredDraftFields = diff;
+      state.draftBaseVersion = savedDraft.baseVersion ?? state.note.version;
+      if (savedDraft.baseVersion !== null && state.note.version !== null && savedDraft.baseVersion !== state.note.version) {
+        restoredConflictServer = { ...state.note };
+      }
+    }
+  }
+  const effectivePending = keptPending || restoredDraftFields;
+  if (effectivePending) {
     for (const key of ['title', 'content', 'color', 'pinned']) {
-      if (key in keptPending) state.note[key] = keptPending[key];
+      if (key in effectivePending) state.note[key] = effectivePending[key];
     }
   }
   state.activeId = note.id;
-  state.pending = keptPending || {};
+  state.pending = effectivePending ? { ...effectivePending } : {};
   state.pendingNoteId = note.id;
   state.editingItemId = null;
   state.busyItems = new Set();
   clearFlash();
   upsertSummary(state.note);
   renderEditor();
-  if (keptPending && Object.keys(keptPending).length > 0) setSaveState(keptSaveState, keptSaveError);
+  if (keptPending && Object.keys(keptPending).length > 0) {
+    setSaveState(keptSaveState, keptSaveError);
+  } else if (restoredDraftFields) {
+    if (restoredConflictServer) {
+      showNoteConflict(state.note.id);
+      state.noteConflict.serverNote = restoredConflictServer;
+      if (restoredConflictServer.updatedAt) {
+        dom.conflictText.textContent = `Заметка изменена на другом устройстве (${formatWhen(restoredConflictServer.updatedAt)}). Выберите действие:`;
+      }
+      setSaveState('error', 'Заметка изменена на другом устройстве');
+      toast('Найден локальный черновик — выберите действие', 'error');
+    } else {
+      setSaveState('dirty');
+      toast('Восстановлен несохранённый черновик');
+      flushSave();
+    }
+  }
   renderList();
   enterEditorView();
 }
@@ -1789,10 +2464,23 @@ async function createNote(type) {
     const openSeq = state.openSeq;
     const { note } = await api.createNote({ type, title: '' });
     if (gen !== state.sessionGen) return;
-    if (openSeq !== state.openSeq) {
-      // User opened another note while create was in flight — don't hijack the editor or wipe its draft.
+    if (
+      openSeq !== state.openSeq
+      || hasPending()
+      || state.saveTimer !== null
+      || state.saveInFlightNoteId !== null
+      || state.editingItemId !== null
+      || state.busyItems.size > 0
+      || (state.drag && state.drag.active)
+      || isAnyDialogOpen()
+      || Boolean(state.note && (state.note.bulkBusy || (state.note.pendingOpCount || 0) > 0))
+      || state.groupBusy
+      || Boolean(state.note && state.note.type === 'todo' && (dom.addText.value.trim() || dom.addQty.value.trim()))
+    ) {
+      // User switched or resumed editing while create was in flight — keep their draft safe.
       upsertSummary(note);
       renderList();
+      toast('Новая заметка добавлена в список');
       return;
     }
     let reload = false;
@@ -1818,8 +2506,10 @@ async function createNote(type) {
     if (gen !== state.sessionGen) return;
     handleError(err, 'Не удалось создать заметку');
   } finally {
-    state.creating = false;
-    buttons.forEach((b) => { b.disabled = false; });
+    if (gen === state.sessionGen) {
+      state.creating = false;
+      buttons.forEach((b) => { b.disabled = false; });
+    }
   }
 }
 
@@ -1855,7 +2545,7 @@ dom.deleteBtn.addEventListener('click', async () => {
     if (isNotFound(err)) removeNoteLocally(note.id);
     else handleError(err, 'Не удалось удалить');
   } finally {
-    dom.deleteBtn.disabled = false;
+    if (gen === state.sessionGen) dom.deleteBtn.disabled = false;
   }
 });
 
@@ -2248,7 +2938,7 @@ function resetNewGroupForm() {
 function closeGroupMenu({ restoreFocus = false } = {}) {
   if (!state.groupMenu.open) return;
   const prevAnchor = state.groupMenu.anchor;
-  state.groupMenu = { open: false, mode: 'add', anchor: null, itemId: null };
+  state.groupMenu = { open: false, seq: state.groupMenu.seq || 0, mode: 'add', anchor: null, itemId: null };
   dom.addGroupMenu.hidden = true;
   dom.addGroupMenu.style.cssText = '';
   resetNewGroupForm();
@@ -2457,7 +3147,7 @@ function openGroupMenu(mode, anchor, itemId = null) {
   }
   closeGroupMenu({ restoreFocus: false });
   closeFilterMoreMenu({ restoreFocus: false });
-  state.groupMenu = { open: true, mode, anchor, itemId };
+  state.groupMenu = { open: true, seq: (state.groupMenu.seq || 0) + 1, mode, anchor, itemId };
   resetNewGroupForm();
   renderGroupMenuList();
   positionPopover(dom.addGroupMenu, anchor);
@@ -2504,44 +3194,57 @@ async function deleteCustomGroup(grp) {
   });
   if (!ok || gen !== state.sessionGen || state.note !== note || state.groupBusy) return;
   state.groupBusy = true;
+  markNoteMutated(note);
   if (state.groupMenu.open) renderGroupMenuList();
-  try {
-    const res = await api.deleteGroup(gid);
-    if (gen !== state.sessionGen || state.note !== note) return;
-    let touched = false;
-    const writable = canEdit();
-    for (const item of note.items) {
-      if (item.groupKey === grp.key) {
-        item.groupKey = 'other';
-        if (writable && Number.isInteger(item.version) && item.version > 0) item.version += 1;
-        touched = true;
-      }
-    }
-    if (state.editDraft.groupKey === grp.key) state.editDraft.groupKey = 'other';
-    syncNoteGroups(note, res, { preserveForeign: true });
-    renderGroupPicker();
-    renderItems(wasEdit && editingId !== null ? `edit-${editingId}-text` : null);
-    if (state.groupMenu.open) {
-      renderGroupMenuList();
-      positionActivePopover();
-    }
-    if (touched) refreshActiveNote();
-    toast('Группа удалена');
-  } catch (err) {
-    if (gen !== state.sessionGen) return;
-    if (isNotFound(err)) {
-      closeGroupMenu({ restoreFocus: false });
-      toast('Группа уже удалена — данные обновлены');
-      refreshActiveNote();
+  await enqueueItemOp(note, async () => {
+    if (gen !== state.sessionGen || state.note !== note) {
+      if (gen === state.sessionGen) state.groupBusy = false;
       return;
     }
-    handleError(err, 'Не удалось удалить группу');
-  } finally {
-    if (gen === state.sessionGen) {
-      state.groupBusy = false;
-      if (state.groupMenu.open) renderGroupMenuList();
+    try {
+      const res = await api.deleteGroup(gid);
+      if (gen !== state.sessionGen || state.note !== note) return;
+      markNoteMutated(note);
+      let touched = false;
+      const writable = canEdit();
+      for (const item of note.items) {
+        if (item.groupKey === grp.key) {
+          item.groupKey = 'other';
+          if (writable && Number.isInteger(item.version) && item.version > 0) {
+            const prevVer = resolveChainedVersion(note, item.id, item.version) ?? item.version;
+            const nextVer = prevVer + 1;
+            item.version = nextVer;
+            recordOwnVersionBump(note, item.id, prevVer, nextVer);
+          }
+          touched = true;
+        }
+      }
+      if (state.editDraft.groupKey === grp.key) state.editDraft.groupKey = 'other';
+      syncNoteGroups(note, res, { preserveForeign: true });
+      renderGroupPicker();
+      renderItems(wasEdit && editingId !== null ? `edit-${editingId}-text` : null);
+      if (state.groupMenu.open) {
+        renderGroupMenuList();
+        positionActivePopover();
+      }
+      if (touched) refreshActiveNote();
+      toast('Группа удалена');
+    } catch (err) {
+      if (gen !== state.sessionGen) return;
+      if (isNotFound(err)) {
+        closeGroupMenu({ restoreFocus: false });
+        toast('Группа уже удалена — данные обновлены');
+        refreshActiveNote();
+        return;
+      }
+      handleError(err, 'Не удалось удалить группу');
+    } finally {
+      if (gen === state.sessionGen) {
+        state.groupBusy = false;
+        if (state.groupMenu.open) renderGroupMenuList();
+      }
     }
-  }
+  });
 }
 
 function renderFilterMoreList() {
@@ -2677,17 +3380,25 @@ dom.newGroupForm.addEventListener('submit', async (e) => {
     return;
   }
   const gen = state.sessionGen;
+  const menuSeq = state.groupMenu.seq;
+  const isSameMenu = () => state.groupMenu.open && state.groupMenu.seq === menuSeq && state.note === note;
   state.groupBusy = true;
+  markNoteMutated(note);
   hideNewGroupError();
   renderGroupMenuList();
   try {
     const res = await api.createGroup(name, note.id);
     if (gen !== state.sessionGen || state.note !== note) return;
+    markNoteMutated(note);
     syncNoteGroups(note, res);
     const createdKey = res.group && typeof res.group.key === 'string' ? res.group.key : 'other';
     const createdName = res.group && typeof res.group.name === 'string' ? res.group.name : name;
     state.groupBusy = false;
-    selectGroupOption(createdKey);
+    if (isSameMenu()) {
+      selectGroupOption(createdKey);
+    } else if (state.groupMenu.open) {
+      renderGroupMenuList();
+    }
     renderGroupPicker();
     renderGroupFilterBar();
     toast(`Группа «${createdName}» создана`);
@@ -2695,11 +3406,16 @@ dom.newGroupForm.addEventListener('submit', async (e) => {
     if (gen !== state.sessionGen) return;
     if (handleSessionError(err)) return;
     state.groupBusy = false;
-    renderGroupMenuList();
-    showNewGroupError((err && err.message) || 'Не удалось создать группу');
-    positionActivePopover();
-    dom.newGroupName.focus();
-    dom.newGroupName.select();
+    if (isSameMenu()) {
+      renderGroupMenuList();
+      showNewGroupError((err && err.message) || 'Не удалось создать группу');
+      positionActivePopover();
+      dom.newGroupName.focus();
+      dom.newGroupName.select();
+    } else {
+      if (state.groupMenu.open) renderGroupMenuList();
+      toast((err && err.message) || 'Не удалось создать группу', 'error');
+    }
   } finally {
     if (gen === state.sessionGen) state.groupBusy = false;
   }
@@ -3083,6 +3799,9 @@ async function commitReorder(status, newVisibleIds, { preferFocusKey = null } = 
   // Optimistic slot-replacement matching server POST /api/notes/:id/items/reorder.
   const col = itemsByStatus(status);
   const targetSet = new Set(newVisibleIds);
+  const prevOrderPairs = col
+    .filter((i) => targetSet.has(i.id))
+    .map((i) => [i.id, Number.isInteger(i.version) && i.version > 0 ? i.version : null]);
   const byId = new Map(col.map((i) => [i.id, i]));
   let ptr = 0;
   const reordered = col
@@ -3098,17 +3817,41 @@ async function commitReorder(status, newVisibleIds, { preferFocusKey = null } = 
 
   const gen = state.sessionGen;
   await enqueueItemOp(note, async () => {
+    if (gen !== state.sessionGen) return;
     try {
-      const res = await api.reorderItems(note.id, status, newVisibleIds);
-      if (gen !== state.sessionGen || state.note !== note) return;
-      if (Array.isArray(res.items)) {
-        if (mySeq === note.reorderSeq) applyServerItems(note, res.items);
-        else mergeServerItemVersions(note, res.items);
+      const expectedOrder = prevOrderPairs
+        .map(([id, baseVer]) => {
+          const v = resolveChainedVersion(note, id, baseVer);
+          return v !== null ? [id, v] : null;
+        })
+        .filter(Boolean);
+      if (expectedOrder.length !== newVisibleIds.length) {
+        if (state.note === note) refreshActiveNote();
+        return;
       }
-      touchNote(new Date().toISOString());
+      const res = await api.reorderItems(note.id, status, newVisibleIds, expectedOrder);
+      if (gen !== state.sessionGen) return;
+      if (Array.isArray(res.items)) {
+        const resById = new Map(res.items.map((it) => [it.id, it]));
+        for (const [id, sentVer] of expectedOrder) {
+          const updated = resById.get(id);
+          if (updated && Number.isInteger(updated.version) && updated.version > sentVer) {
+            recordOwnVersionBump(note, id, sentVer, updated.version);
+          }
+        }
+        if (state.note === note) {
+          if (mySeq === note.reorderSeq) applyServerItems(note, res.items);
+          else mergeServerItemVersions(note, res.items);
+        }
+      }
+      if (state.note === note) touchNote(new Date().toISOString());
     } catch (err) {
-      if (gen !== state.sessionGen || state.note !== note) return;
+      if (gen !== state.sessionGen) return;
       if (handleSessionError(err)) return;
+      if (state.note !== note) {
+        handleError(err, 'Не удалось изменить порядок');
+        return;
+      }
       if ((err instanceof ApiError && err.status === 409 && (err.code === 'REORDER_CONFLICT' || err.code === 'VERSION_CONFLICT')) || isNotFound(err)) {
         toast('Список изменился — данные обновлены', 'error');
         refreshActiveNote();
@@ -3182,9 +3925,71 @@ function triggerFlash(...ids) {
   }, 950);
 }
 
-function enqueueItemOp(note, task) {
+function recordOwnVersionBump(note, id, fromVer, toVer) {
+  if (!note || !Number.isInteger(fromVer) || !Number.isInteger(toVer) || toVer <= fromVer) return;
+  if (!note.ownVersionBumps) note.ownVersionBumps = new Map();
+  let chain = note.ownVersionBumps.get(id);
+  if (!chain) {
+    chain = new Map();
+    note.ownVersionBumps.set(id, chain);
+  }
+  chain.set(fromVer, toVer);
+}
+
+function resolveChainedVersion(note, id, baseVer) {
+  if (!Number.isInteger(baseVer) || baseVer <= 0) return null;
+  const chain = note && note.ownVersionBumps && note.ownVersionBumps.get(id);
+  let v = baseVer;
+  const seen = new Set();
+  while (chain && chain.has(v) && !seen.has(v)) {
+    seen.add(v);
+    v = chain.get(v);
+  }
+  return v;
+}
+
+function recordPatchItemVersionBumps(note, id, expectedVersion, res) {
+  if (!note || !res) return;
+  const resItems = Array.isArray(res.items) ? res.items : null;
+  if (expectedVersion !== null) {
+    const updatedSelf = (res.item && res.item.id === id)
+      ? res.item
+      : (resItems ? resItems.find((it) => it && it.id === id) : null);
+    if (updatedSelf && Number.isInteger(updatedSelf.version) && updatedSelf.version > expectedVersion) {
+      recordOwnVersionBump(note, id, expectedVersion, updatedSelf.version);
+    }
+  }
+  // Track merges into an existing target row or updated remainder row whose version also bumped.
+  const extraTargets = [];
+  if (res.item && res.item.id !== id && Number.isInteger(res.item.version)) extraTargets.push(res.item);
+  if (typeof res.remainderItemId === 'number' && res.remainderItemId !== id && resItems) {
+    const rem = resItems.find((it) => it && it.id === res.remainderItemId);
+    if (rem && Number.isInteger(rem.version)) extraTargets.push(rem);
+  }
+  for (const target of extraTargets) {
+    const local = note.items.find((it) => it.id === target.id);
+    const prevVer = local ? resolveChainedVersion(note, target.id, local.version) : null;
+    if (prevVer !== null && target.version > prevVer) {
+      recordOwnVersionBump(note, target.id, prevVer, target.version);
+    }
+  }
+}
+
+function enqueueItemOp(note, task, { mutate = true } = {}) {
+  if (mutate) markNoteMutated(note);
+  note.pendingOpCount = (note.pendingOpCount || 0) + 1;
   const prev = note.itemChain || Promise.resolve();
-  const next = prev.then(task, task);
+  const wrapped = async () => {
+    if (mutate) markNoteMutated(note);
+    try {
+      return await task();
+    } finally {
+      note.pendingOpCount = Math.max(0, (note.pendingOpCount || 1) - 1);
+      if (note.pendingOpCount === 0 && note.ownVersionBumps) note.ownVersionBumps.clear();
+      if (mutate) markNoteMutated(note);
+    }
+  };
+  const next = prev.then(wrapped, wrapped);
   note.itemChain = next.catch(() => {});
   return next;
 }
@@ -3194,6 +3999,7 @@ function mergeServerItemVersions(note, serverItems) {
   const byId = new Map(note.items.map((i) => [i.id, i]));
   for (const raw of serverItems) {
     if (!raw || typeof raw.id !== 'number') continue;
+    if (state.note === note && state.busyItems.has(raw.id)) continue;
     const local = byId.get(raw.id);
     if (!local) continue;
     if (Number.isInteger(raw.version) && raw.version > 0) local.version = raw.version;
@@ -3205,29 +4011,26 @@ function applyServerItems(note, serverItems) {
   if (!Array.isArray(serverItems)) return;
   const normalized = serverItems.map(normItem);
   const temps = note.items.filter((i) => i.id < 0);
-  if (state.busyItems.size === 0) {
+  const hasBusy = state.note === note && state.busyItems.size > 0;
+  if (!hasBusy) {
     note.items = [...normalized, ...temps];
   } else {
-    // Preserve optimistic local state (or local deletion) for other rows still in flight,
-    // while advancing their server version so queued PATCHes send a fresh expectedVersion.
+    // Preserve optimistic local state AND base version for rows still in flight:
+    // never overwrite a busy row's version from a server snapshot that may contain colleague edits.
     const localById = new Map(note.items.map((i) => [i.id, i]));
     const merged = [];
     for (const sItem of normalized) {
       if (state.busyItems.has(sItem.id)) {
         const local = localById.get(sItem.id);
-        if (local) {
-          if (Number.isInteger(sItem.version) && sItem.version > 0) local.version = sItem.version;
-          if (sItem.updatedAt) local.updatedAt = sItem.updatedAt;
-          merged.push(local);
-        }
+        if (local) merged.push(local);
       } else {
         merged.push(sItem);
       }
     }
     note.items = [...merged, ...temps];
   }
-  if (state.editingItemId !== null && !findItem(state.editingItemId)) state.editingItemId = null;
-  syncStats();
+  if (state.note === note && state.editingItemId !== null && !findItem(state.editingItemId)) state.editingItemId = null;
+  if (state.note === note) syncStats();
 }
 
 function applyPatchItemResponse(note, origId, res, { origWasBought = false } = {}) {
@@ -3572,6 +4375,7 @@ async function commitEdit(id, { keepFocus = true } = {}) {
     return;
   }
   const gen = state.sessionGen;
+  const baseVer = Number.isInteger(item.version) && item.version > 0 ? item.version : null;
   const origWasBought = item.status === 'bought';
   const zeroReturn = origWasBought && nonPos === 'zero';
   const prev = { text: item.text, quantity: item.quantity, groupKey: item.groupKey || 'other' };
@@ -3579,16 +4383,14 @@ async function commitEdit(id, { keepFocus = true } = {}) {
   state.busyItems.add(id);
   renderItems(!zeroReturn && keepFocus ? `edit-${id}` : null);
   await enqueueItemOp(note, async () => {
+    if (gen !== state.sessionGen) return;
     try {
-      const curItem = findItem(id);
-      if (!curItem) {
-        state.busyItems.delete(id);
-        return;
-      }
-      const expectedVersion = Number.isInteger(curItem.version) && curItem.version > 0 ? curItem.version : null;
+      const expectedVersion = resolveChainedVersion(note, id, baseVer);
       const payload = expectedVersion !== null ? { ...fields, expectedVersion } : fields;
       const res = await api.patchItem(note.id, id, payload);
-      if (gen !== state.sessionGen || state.note !== note) return;
+      if (gen !== state.sessionGen) return;
+      recordPatchItemVersionBumps(note, id, expectedVersion, res);
+      if (state.note !== note) return;
       state.busyItems.delete(id);
       applyPatchItemResponse(note, id, res, { origWasBought });
       if ('groupKey' in fields && state.groupFilter !== 'all' && fields.groupKey !== state.groupFilter) {
@@ -3596,9 +4398,13 @@ async function commitEdit(id, { keepFocus = true } = {}) {
         toast(`Перенесено в группу «${movedGrp.name}»`);
       }
     } catch (err) {
-      if (gen !== state.sessionGen || state.note !== note) return;
+      if (gen !== state.sessionGen) return;
+      if (state.note !== note) {
+        handleError(err, 'Не удалось изменить пункт');
+        return;
+      }
       state.busyItems.delete(id);
-      const cur = findItem(id);
+      const cur = note.items.find((i) => i.id === id);
       if (cur) Object.assign(cur, prev);
       syncStats();
       handleItemError(err, 'Не удалось изменить пункт');
@@ -3805,6 +4611,7 @@ async function moveItem(id, status, { quantity, fromDialog = false } = {}) {
   }
 
   const gen = state.sessionGen;
+  const baseVer = Number.isInteger(item.version) && item.version > 0 ? item.version : null;
   const prev = { status: item.status, position: item.position, quantity: item.quantity };
   const basePayload = !hasQty || quantity === (item.quantity || '') ? { status } : { status, quantity };
 
@@ -3823,22 +4630,24 @@ async function moveItem(id, status, { quantity, fromDialog = false } = {}) {
   }
 
   await enqueueItemOp(note, async () => {
+    if (gen !== state.sessionGen) return;
     try {
-      const curItem = findItem(id);
-      if (!curItem) {
-        state.busyItems.delete(id);
-        return;
-      }
-      const expectedVersion = Number.isInteger(curItem.version) && curItem.version > 0 ? curItem.version : null;
+      const expectedVersion = resolveChainedVersion(note, id, baseVer);
       const payload = expectedVersion !== null ? { ...basePayload, expectedVersion } : basePayload;
       const res = await api.patchItem(note.id, id, payload);
-      if (gen !== state.sessionGen || state.note !== note) return;
+      if (gen !== state.sessionGen) return;
+      recordPatchItemVersionBumps(note, id, expectedVersion, res);
+      if (state.note !== note) return;
       state.busyItems.delete(id);
       applyPatchItemResponse(note, id, res);
     } catch (err) {
-      if (gen !== state.sessionGen || state.note !== note) return;
+      if (gen !== state.sessionGen) return;
+      if (state.note !== note) {
+        handleError(err, 'Не удалось перенести пункт');
+        return;
+      }
       state.busyItems.delete(id);
-      const cur = findItem(id);
+      const cur = note.items.find((i) => i.id === id);
       if (cur) Object.assign(cur, prev);
       syncStats();
       handleItemError(err, 'Не удалось перенести пункт');
@@ -3866,6 +4675,7 @@ async function deleteItem(id) {
   }
 
   const gen = state.sessionGen;
+  const baseVer = Number.isInteger(item.version) && item.version > 0 ? item.version : null;
   const index = note.items.indexOf(item);
   note.items.splice(index, 1);
   if (state.editingItemId === id) state.editingItemId = null;
@@ -3873,17 +4683,23 @@ async function deleteItem(id) {
   syncStats();
   renderItems(focusKey);
   await enqueueItemOp(note, async () => {
+    if (gen !== state.sessionGen) return;
     try {
-      await api.deleteItem(note.id, id);
+      const expectedVersion = resolveChainedVersion(note, id, baseVer) ?? undefined;
+      await api.deleteItem(note.id, id, expectedVersion);
       if (gen !== state.sessionGen || state.note !== note) return;
       touchNote(new Date().toISOString());
     } catch (err) {
-      if (gen !== state.sessionGen || state.note !== note) return;
+      if (gen !== state.sessionGen) return;
+      if (state.note !== note) {
+        handleError(err, 'Не удалось удалить пункт');
+        return;
+      }
       if (isNotFound(err)) {
         refreshActiveNote(); // item (or access) already gone — resync
         return;
       }
-      if (!findItem(id)) note.items.splice(Math.min(index, note.items.length), 0, item);
+      if (!note.items.some((i) => i.id === id)) note.items.splice(Math.min(index, note.items.length), 0, item);
       syncStats();
       handleItemError(err, 'Не удалось удалить пункт');
     } finally {
@@ -3985,6 +4801,13 @@ dom.addForm.addEventListener('submit', async (e) => {
       if (quantity) body.quantity = quantity;
       const res = await api.addItem(note.id, body);
       if (gen !== state.sessionGen || state.note !== note) return;
+      if (res.merged === true && res.item && Number.isInteger(res.item.version)) {
+        const prevTarget = note.items.find((i) => i.id === res.item.id);
+        const prevVer = prevTarget ? resolveChainedVersion(note, res.item.id, prevTarget.version) : null;
+        if (prevVer !== null && res.item.version > prevVer) {
+          recordOwnVersionBump(note, res.item.id, prevVer, res.item.version);
+        }
+      }
       if (tempId !== null) {
         const idx = note.items.findIndex((i) => i.id === tempId);
         if (idx >= 0) note.items.splice(idx, 1);
@@ -4041,26 +4864,49 @@ async function bulk(action) {
   const note = state.note;
   if (!note || !canEdit() || note.bulkBusy) return;
   const gen = state.sessionGen;
+  const src = action === 'move_all_to_bought' ? 'to_buy' : 'bought';
   if (action === 'clear_bought') {
-    const count = note.items.filter((i) => i.status === 'bought').length;
-    const ok = await confirmDialog({
-      title: 'Очистить готовое?',
-      message: `${count} ${plural(count, 'пункт будет удалён', 'пункта будут удалены', 'пунктов будут удалены')} из списка.`,
-      confirmText: 'Очистить',
-    });
-    if (!ok || gen !== state.sessionGen || state.note !== note) return;
+    if (note.clearConfirming) return;
+    note.clearConfirming = true;
+    try {
+      while (note.itemChain && (note.pendingOpCount || 0) > 0) {
+        await note.itemChain;
+        if (gen !== state.sessionGen || state.note !== note || !canEdit() || note.bulkBusy) return;
+      }
+      const count = itemsByStatus(src).filter((i) => i.id > 0).length;
+      if (count === 0) return;
+      const ok = await confirmDialog({
+        title: 'Очистить готовое?',
+        message: `${count} ${plural(count, 'пункт будет удалён', 'пункта будут удалены', 'пунктов будут удалены')} из списка.`,
+        confirmText: 'Очистить',
+      });
+      if (!ok || gen !== state.sessionGen || state.note !== note || !canEdit() || note.bulkBusy) return;
+    } finally {
+      note.clearConfirming = false;
+    }
   }
+  const expectedItems = itemsByStatus(src)
+    .filter((i) => i.id > 0 && Number.isInteger(i.version) && i.version > 0)
+    .map((i) => [i.id, i.version]);
   note.bulkBusy = true;
   renderItems();
   await enqueueItemOp(note, async () => {
+    if (gen !== state.sessionGen) {
+      note.bulkBusy = false;
+      return;
+    }
     try {
-      if (gen !== state.sessionGen || state.note !== note) return;
-      const { items } = await api.bulkItems(note.id, action);
+      const resolvedExpected = expectedItems.map(([id, baseVer]) => [id, resolveChainedVersion(note, id, baseVer) ?? baseVer]);
+      const { items } = await api.bulkItems(note.id, action, resolvedExpected);
       if (gen !== state.sessionGen || state.note !== note) return;
       applyServerItems(note, items);
       touchNote(new Date().toISOString());
     } catch (err) {
-      if (gen !== state.sessionGen || state.note !== note) return;
+      if (gen !== state.sessionGen) return;
+      if (state.note !== note) {
+        handleError(err, 'Не удалось выполнить действие');
+        return;
+      }
       handleItemError(err, 'Не удалось выполнить действие');
     } finally {
       note.bulkBusy = false;
@@ -4331,33 +5177,38 @@ async function removeContact(username) {
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') {
+    stopNotePolling();
     if (hasPending()) flushSave();
   } else if (state.user && !dom.app.hidden) {
     loadNotes({ preserveCount: true }); // pick up notes shared/changed while away without shrinking pagination
+    startNotePolling();
+    pollActiveNote();
   }
 });
 
 window.addEventListener('pagehide', () => {
-  if (!hasPending() || state.pendingNoteId === null) return;
-  if (isNoteConflicted(state.pendingNoteId)) return;
-  if (state.saveInFlightNoteId === state.pendingNoteId) return;
+  if (state.note && hasAnyDraft(state.note.id)) saveLocalDraft(state.note.id);
+  const noteId = state.pendingNoteId ?? state.saveInFlightNoteId;
+  if (noteId === null) return;
+  if (isNoteConflicted(noteId)) return;
+  const inFlight = state.saveInFlightNoteId === noteId;
+  if (inFlight && state.saveInFlightKeepalive && !hasPending()) return;
+  const fields = getCombinedDraftFields(noteId);
+  if (Object.keys(fields).length === 0) return;
   clearTimeout(state.saveTimer);
   state.saveTimer = null;
   // Best-effort final write that survives page unload. Pending is kept so a
   // regular flush still runs if the page is restored from the bfcache.
-  const fields = { ...state.pending };
   const n = state.note;
-  if (n && n.id === state.pendingNoteId && !n.isOwner && 'pinned' in fields && Object.keys(fields).length > 1) {
+  if (n && n.id === noteId && !n.isOwner && 'pinned' in fields && Object.keys(fields).length > 1) {
     delete fields.pinned;
   }
-  if (n && n.id === state.pendingNoteId && hasEditableNoteFields(fields) && typeof n.version === 'number') {
-    fields.expectedVersion = n.version;
+  const baseVer = state.draftBaseVersion ?? (n && n.id === noteId && Number.isInteger(n.version) ? n.version : null);
+  if (hasEditableNoteFields(fields) && baseVer !== null) {
+    fields.expectedVersion = baseVer;
   }
-  state.keepalivePending = {
-    noteId: state.pendingNoteId,
-    version: n && n.id === state.pendingNoteId ? n.version : null,
-  };
-  api.patchNote(state.pendingNoteId, fields, { keepalive: true }).catch(() => {});
+  state.keepalivePending = { noteId, version: baseVer };
+  api.patchNote(noteId, fields, { keepalive: true }).catch(() => {});
 });
 
 window.addEventListener('pageshow', async (e) => {
@@ -4367,18 +5218,33 @@ window.addEventListener('pageshow', async (e) => {
   const note = state.note;
   if (!ka || !state.user || !note || note.id !== ka.noteId) return;
   const gen = state.sessionGen;
+  if (state.saveInFlightNoteId === note.id) {
+    await state.saveChain;
+    if (gen !== state.sessionGen || state.note !== note) return;
+  }
+  const startMutSeq = note.mutationSeq || 0;
   try {
     const { note: fresh } = await api.getNote(note.id);
     if (gen !== state.sessionGen || state.note !== note) return;
+    if ((note.mutationSeq || 0) !== startMutSeq) {
+      if (hasPending() && !state.saveTimer && state.saveInFlightNoteId !== note.id && !isNoteConflicted(note.id)) {
+        flushSave();
+      }
+      return;
+    }
     normalizeNote(fresh);
     if (state.pendingNoteId === note.id) {
       for (const [k, v] of Object.entries(state.pending)) {
-        if (k in fresh && fresh[k] === v) delete state.pending[k];
+        if (k in fresh && noteFieldMatchesServer(k, v, fresh[k])) delete state.pending[k];
       }
     }
     if (!hasPending()) {
-      if (Number.isInteger(fresh.version) && fresh.version > 0) note.version = fresh.version;
-      if (fresh.updatedAt) note.updatedAt = fresh.updatedAt;
+      clearTimeout(state.retryTimer);
+      state.retryTimer = null;
+      clearNoteConflict();
+      fastForwardCleanEditor(note, fresh);
+      state.draftBaseVersion = null;
+      clearLocalDraft(note.id);
       applyServerNote(fresh);
       if (!state.saveTimer && !isNoteConflicted(note.id)) setSaveState('saved');
     } else if (
@@ -4394,13 +5260,28 @@ window.addEventListener('pageshow', async (e) => {
       }
       setSaveState('error', 'Заметка изменена на другом устройстве');
     } else {
-      if (Number.isInteger(fresh.version) && fresh.version > 0) note.version = fresh.version;
-      if (fresh.updatedAt) note.updatedAt = fresh.updatedAt;
+      fastForwardCleanEditor(note, fresh, { skipFields: state.pending });
       flushSave();
     }
   } catch (err) {
     if (gen !== state.sessionGen) return;
-    handleSessionError(err);
+    if (handleSessionError(err)) return;
+    if (isNotFound(err)) {
+      removeNoteLocally(note.id);
+      toast('Заметка удалена или доступ к ней закрыт', 'error');
+      return;
+    }
+    if (state.note === note && state.pendingNoteId === note.id && hasPending() && !isNoteConflicted(note.id)) {
+      setSaveState('error', (err && err.message) || 'Не удалось проверить сохранение');
+      if (isTransient(err)) {
+        clearTimeout(state.retryTimer);
+        state.retryTimer = setTimeout(() => {
+          if (gen === state.sessionGen && state.note === note && state.saveState === 'error' && hasPending()) {
+            flushSave();
+          }
+        }, RETRY_DELAY);
+      }
+    }
   }
 });
 
@@ -4425,4 +5306,5 @@ setInterval(() => {
 
 buildPalette();
 renderThemeToggle();
+pruneExpiredLocalDrafts();
 boot();

@@ -1,7 +1,9 @@
 """SQLite schema, connection helpers and concurrency-safe migrations for notes-webapp."""
 import contextlib
+import functools
 import os
 import sqlite3
+import unicodedata
 
 from groups import BUILTIN_NAMES_BY_KEY
 
@@ -93,10 +95,20 @@ CREATE INDEX IF NOT EXISTS idx_recent_groups_user_seq ON user_recent_groups(user
 """
 
 
+@functools.lru_cache(maxsize=64)
+def _fold_needle(needle):
+    s = str(needle)
+    return s.lower() if s.isascii() else unicodedata.normalize("NFC", s).casefold()
+
+
 def _cf_contains(hay, needle):
     if not needle:
         return 1
-    return 1 if needle in (hay or "").casefold() else 0
+    if not hay:
+        return 0
+    s = str(hay)
+    h = s.lower() if s.isascii() else unicodedata.normalize("NFC", s).casefold()
+    return 1 if _fold_needle(needle) in h else 0
 
 
 def _builtin_group_name(group_key):

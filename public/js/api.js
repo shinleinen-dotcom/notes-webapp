@@ -19,6 +19,7 @@ export class ApiError extends Error {
 const MUTATING = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
 // Browsers cap keepalive request bodies at 64 KiB in total (UTF-8 bytes).
 const KEEPALIVE_LIMIT = 60000;
+const DEFAULT_TIMEOUT_MS = 20000;
 const UTF8_ENCODER = new TextEncoder();
 
 function defaultMessage(status) {
@@ -41,22 +42,60 @@ async function request(method, path, body, options = {}) {
     init.body = JSON.stringify(body ?? {});
     if (options.keepalive && UTF8_ENCODER.encode(init.body).length < KEEPALIVE_LIMIT) init.keepalive = true;
   }
-  if (options.signal) init.signal = options.signal;
 
-  let res;
-  try {
-    res = await fetch(`${API_BASE}${path}`, init);
-  } catch (err) {
-    if (err && err.name === 'AbortError') throw err;
-    throw new ApiError(0, 'NETWORK_ERROR', 'Нет связи с сервером. Проверьте подключение.');
+  let timeoutId = null;
+  let timedOut = false;
+  const extSignal = options.signal || null;
+  let onExtAbort = null;
+  if (!init.keepalive) {
+    const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? options.timeoutMs
+      : DEFAULT_TIMEOUT_MS;
+    const ac = new AbortController();
+    if (extSignal && extSignal.aborted) {
+      ac.abort();
+    } else {
+      if (extSignal) {
+        onExtAbort = () => ac.abort();
+        extSignal.addEventListener('abort', onExtAbort, { once: true });
+      }
+      timeoutId = setTimeout(() => {
+        if (ac.signal.aborted) return;
+        timedOut = true;
+        ac.abort();
+      }, timeoutMs);
+    }
+    init.signal = ac.signal;
+  } else if (extSignal) {
+    init.signal = extSignal;
   }
 
+  let res;
   let data = null;
   let text = '';
   try {
-    text = await res.text();
-  } catch {
-    text = '';
+    try {
+      res = await fetch(`${API_BASE}${path}`, init);
+    } catch (err) {
+      if (timedOut) {
+        throw new ApiError(0, 'NETWORK_TIMEOUT', 'Превышено время ожидания ответа сервера. Проверьте подключение.');
+      }
+      if (err && err.name === 'AbortError') throw err;
+      throw new ApiError(0, 'NETWORK_ERROR', 'Нет связи с сервером. Проверьте подключение.');
+    }
+
+    try {
+      text = await res.text();
+    } catch (err) {
+      if (timedOut) {
+        throw new ApiError(0, 'NETWORK_TIMEOUT', 'Превышено время ожидания ответа сервера. Проверьте подключение.');
+      }
+      if (err && err.name === 'AbortError') throw err;
+      text = '';
+    }
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
+    if (extSignal && onExtAbort) extSignal.removeEventListener('abort', onExtAbort);
   }
   if (text) {
     try {
@@ -102,27 +141,43 @@ export const api = {
   changePassword: (currentPassword, newPassword) =>
     request('POST', '/auth/change-password', { currentPassword, newPassword }),
 
-  listNotes({ type = 'all', scope = 'all', q = '', limit, offset } = {}, options) {
+  listNotes({ type = 'all', scope = 'all', q = '', limit, offset, cursor } = {}, options) {
     const params = new URLSearchParams({
       type: NOTE_TYPES.has(type) ? type : 'all',
       scope: SCOPES.has(scope) ? scope : 'all',
     });
     if (q) params.set('q', q);
     if (Number.isInteger(limit) && limit > 0) params.set('limit', String(limit));
-    if (Number.isInteger(offset) && offset > 0) params.set('offset', String(offset));
+    if (typeof cursor === 'string' && cursor) {
+      params.set('cursor', cursor);
+    } else if (Number.isInteger(offset) && offset > 0) {
+      params.set('offset', String(offset));
+    }
     return request('GET', `/notes?${params.toString()}`, undefined, options);
   },
   createNote: (data) => request('POST', '/notes', data),
-  getNote: (noteId) => request('GET', `/notes/${id(noteId)}`),
+  getNote: (noteId, options) => request('GET', `/notes/${id(noteId)}`, undefined, options),
   patchNote: (noteId, fields, options) => request('PATCH', `/notes/${id(noteId)}`, fields, options),
   deleteNote: (noteId) => request('DELETE', `/notes/${id(noteId)}`, {}),
 
   addItem: (noteId, data) => request('POST', `/notes/${id(noteId)}/items`, data),
   patchItem: (noteId, itemId, fields) => request('PATCH', `/notes/${id(noteId)}/items/${id(itemId)}`, fields),
-  deleteItem: (noteId, itemId) => request('DELETE', `/notes/${id(noteId)}/items/${id(itemId)}`, {}),
-  bulkItems: (noteId, action) => request('POST', `/notes/${id(noteId)}/items/bulk`, { action }),
-  reorderItems: (noteId, status, itemIds) =>
-    request('POST', `/notes/${id(noteId)}/items/reorder`, { status, itemIds }),
+  deleteItem(noteId, itemId, expectedVersion) {
+    const q = Number.isInteger(expectedVersion) && expectedVersion > 0
+      ? `?expectedVersion=${expectedVersion}`
+      : '';
+    return request('DELETE', `/notes/${id(noteId)}/items/${id(itemId)}${q}`, {});
+  },
+  bulkItems(noteId, action, expectedItems) {
+    const body = { action };
+    if (Array.isArray(expectedItems)) body.expectedItems = expectedItems;
+    return request('POST', `/notes/${id(noteId)}/items/bulk`, body);
+  },
+  reorderItems(noteId, status, itemIds, expectedOrder) {
+    const body = { status, itemIds };
+    if (Array.isArray(expectedOrder)) body.expectedOrder = expectedOrder;
+    return request('POST', `/notes/${id(noteId)}/items/reorder`, body);
+  },
 
   listShares: (noteId) => request('GET', `/notes/${id(noteId)}/shares`),
   share: (noteId, username, permission) =>
