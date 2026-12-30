@@ -1376,9 +1376,14 @@ for i in $(seq 1 30); do
         probe_ok=$("$PY_BIN" -I -c '
 import json, sys, urllib.error, urllib.request
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+tok = "A" * 43
+req = urllib.request.Request(
+    f"http://127.0.0.1:{sys.argv[1]}/api/auth/me",
+    headers={"Cookie": f"__Host-notes_sid={tok}; notes_sid={tok}", "Accept": "application/json"},
+)
 try:
-    opener.open(f"http://127.0.0.1:{sys.argv[1]}/api/auth/me", timeout=2)
-    print(0)
+    with opener.open(req, timeout=2):
+        print(0)
 except urllib.error.HTTPError as e:
     try:
         body = e.read(4096).decode("utf-8", "replace")
